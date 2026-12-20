@@ -39,7 +39,20 @@ jobs:
           key: debug-keystore-v1
 
       - name: APK bauen
-        run: gradle assembleDebug --stacktrace
+        shell: bash
+        run: gradle assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Fehler in die Zusammenfassung schreiben
+        if: failure()
+        run: |
+          {
+            echo '### Build-Fehler'
+            echo '```'
+            grep -E -A4 '^e: |What went wrong|error:|FAILED' build.log | head -60
+            echo '--- Ende des Logs ---'
+            tail -30 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
