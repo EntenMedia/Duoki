@@ -18,10 +18,15 @@ jobs:
   entpacken:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          token: ${{ secrets.PUSH_TOKEN || github.token }}
+      - name: Repository holen (SHA-256-Format)
+        env:
+          TOKEN: ${{ secrets.PUSH_TOKEN || github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" FETCH_HEAD
 
       - name: SHA-256 anzeigen und pruefen
         run: |
@@ -37,6 +42,7 @@ jobs:
       - name: Entpacken und in den Repository-Hauptordner legen
         env:
           HAS_PAT: ${{ secrets.PUSH_TOKEN != '' }}
+          BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           [ -f Duoapp.zip ] || exit 0
           rm -rf /tmp/x && mkdir /tmp/x
@@ -52,7 +58,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "Duoapp.zip entpackt"
-          git push
+          git push origin "HEAD:$BRANCH"
 
       - name: APK-Build starten (falls er nicht von selbst startet)
         env:
