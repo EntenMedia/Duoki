@@ -39,3 +39,37 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Android-Lizenzen akzeptieren
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Debug-Schluessel wiederverwenden
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+
+      - name: APK bauen
+        shell: bash
+        run: gradle assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Fehler in die Zusammenfassung schreiben
+        if: failure()
+        run: |
+          {
+            echo '### Build-Fehler'
+            echo '```'
+            grep -E -A4 '^e: |What went wrong|error:|FAILED' build.log | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: "**/build/outputs/apk/debug/*.apk"
