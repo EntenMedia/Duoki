@@ -260,7 +260,7 @@ fun SettingsScreen(vm: MainViewModel) {
     var gm2 by remember { mutableStateOf(s.geminiKey2) }
     var gmModel by remember { mutableStateOf(s.geminiModel) }
     var client by remember { mutableStateOf(s.ghClientId) }
-    var token by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf(s.ghToken) }
     var isPublic by remember { mutableStateOf(s.repoPublic) }
 
     val save = {
@@ -268,10 +268,11 @@ fun SettingsScreen(vm: MainViewModel) {
         s.rpm = rpm.toIntOrNull() ?: 38
         s.geminiKey1 = gm1; s.geminiKey2 = gm2; s.geminiModel = gmModel
         s.ghClientId = client
-        if (token.isNotBlank()) { s.ghToken = token; token = "" }
+        if (token.isNotBlank()) s.ghToken = token
         s.repoPublic = isPublic
         vm.refreshSettings()
         vm.addLog("Einstellungen gespeichert.")
+        vm.note("Einstellungen gespeichert.")
     }
 
     Column(
@@ -299,8 +300,8 @@ fun SettingsScreen(vm: MainViewModel) {
             Text("Neue Repositories öffentlich anlegen")
         }
         if (vm.ghUser.isNotBlank()) Text("Angemeldet als ${vm.ghUser}")
-        else if (vm.hasToken) Text("Token gespeichert")
-        if (vm.deviceInfo.isNotBlank()) Text(vm.deviceInfo, color = MaterialTheme.colorScheme.primary)
+        else if (vm.hasToken) Text("Token gespeichert. Zum Prüfen auf „Mit GitHub anmelden“ tippen.")
+        if (vm.status.isNotBlank()) Text(vm.status, color = MaterialTheme.colorScheme.primary)
         OutlinedButton(onClick = { save(); vm.githubLogin() }, enabled = !vm.busy) { Text("Mit GitHub anmelden") }
 
         Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Speichern") }

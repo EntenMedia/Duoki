@@ -43,6 +43,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var hasToken by mutableStateOf(settings.ghToken.isNotBlank())
         private set
+    var status by mutableStateOf("")
+        private set
+
+    fun note(t: String) { status = t }
 
     fun addLog(t: String) {
         log.add(t)
@@ -58,14 +62,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         busy = true
         addLog("▶ $title")
+        status = "⏳ $title …"
         viewModelScope.launch {
             try {
                 block()
                 addLog("✔ Fertig: $title")
+                if (status.startsWith("⏳")) status = "✔ $title"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 addLog("✖ Fehler: ${e.message ?: e.toString()}")
+                status = "✖ ${e.message ?: e.toString()}"
             } finally {
                 busy = false
             }
@@ -161,23 +168,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- GitHub ----------
 
     fun githubLogin() = run("GitHub-Anmeldung") {
+    val gh = GitHub(settings)
+    if (settings.ghToken.isBlank()) {
         if (settings.ghClientId.isBlank()) {
-            throw IOException("Bitte in den Einstellungen die Client-ID einer GitHub-OAuth-App eintragen (Device Flow aktivieren) oder ein Token einfügen.")
+            throw IOException("Weder Token noch Client-ID gespeichert. Token einfügen und auf Speichern tippen.")
         }
-        val gh = GitHub(settings)
         val dc = gh.startDevice()
         deviceInfo = "Code ${dc.userCode} auf ${dc.uri} eingeben"
+        status = deviceInfo
         addLog(deviceInfo)
         getApplication<Application>().startActivity(
             Intent(Intent.ACTION_VIEW, Uri.parse(dc.uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
-        val token = gh.pollDevice(dc)
-        settings.ghToken = token
-        settings.ghUser = gh.me()
+        settings.ghToken = gh.pollDevice(dc)
         deviceInfo = ""
-        refreshSettings()
-        addLog("Angemeldet als ${settings.ghUser}")
     }
+    settings.ghUser = gh.me()
+    refreshSettings()
+    addLog("Angemeldet als ${settings.ghUser}")
+    status = "✔ Angemeldet als ${settings.ghUser}"
+}
 
     private suspend fun pushNow(name: String): String? {
         if (settings.ghToken.isBlank()) throw IOException("Bitte zuerst in den Einstellungen bei GitHub anmelden.")
