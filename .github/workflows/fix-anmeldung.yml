@@ -1,0 +1,99 @@
+name: App-Fix Anmeldung
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository holen (SHA-256-Format)
+        env:
+          TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" FETCH_HEAD
+
+      - name: Code anpassen
+        run: |
+          cat > patch.py <<'PY'
+          import re, pathlib
+          base = "app/src/main/java/de/entenmedia/duoapp/"
+          vm = pathlib.Path(base + "MainViewModel.kt")
+          ui = pathlib.Path(base + "MainActivity.kt")
+          s = vm.read_text()
+          u = ui.read_text()
+          if "var status by" in s:
+              print("Schon angepasst.")
+              raise SystemExit(0)
+
+          def rep(t, old, new):
+              assert old in t, "Nicht gefunden: " + old[:70]
+              return t.replace(old, new, 1)
+
+          s = rep(s, "    var hasToken by mutableStateOf(settings.ghToken.isNotBlank())\n        private set\n",
+                     "    var hasToken by mutableStateOf(settings.ghToken.isNotBlank())\n        private set\n    var status by mutableStateOf(\"\")\n        private set\n\n    fun note(t: String) { status = t }\n")
+          s = rep(s, "        addLog(\"▶ $title\")\n",
+                     "        addLog(\"▶ $title\")\n        status = \"⏳ $title …\"\n")
+          s = rep(s, "                addLog(\"✔ Fertig: $title\")\n",
+                     "                addLog(\"✔ Fertig: $title\")\n                if (status.startsWith(\"⏳\")) status = \"✔ $title\"\n")
+          s = rep(s, "                addLog(\"✖ Fehler: ${e.message ?: e.toString()}\")\n",
+                     "                addLog(\"✖ Fehler: ${e.message ?: e.toString()}\")\n                status = \"✖ ${e.message ?: e.toString()}\"\n")
+
+          NEW = """    fun githubLogin() = run("GitHub-Anmeldung") {
+              val gh = GitHub(settings)
+              if (settings.ghToken.isBlank()) {
+                  if (settings.ghClientId.isBlank()) {
+                      throw IOException("Weder Token noch Client-ID gespeichert. Token einfügen und auf Speichern tippen.")
+                  }
+                  val dc = gh.startDevice()
+                  deviceInfo = "Code ${dc.userCode} auf ${dc.uri} eingeben"
+                  status = deviceInfo
+                  addLog(deviceInfo)
+                  getApplication<Application>().startActivity(
+                      Intent(Intent.ACTION_VIEW, Uri.parse(dc.uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+                  settings.ghToken = gh.pollDevice(dc)
+                  deviceInfo = ""
+              }
+              settings.ghUser = gh.me()
+              refreshSettings()
+              addLog("Angemeldet als ${settings.ghUser}")
+              status = "✔ Angemeldet als ${settings.ghUser}"
+          }
+          """
+          pattern = r'    fun githubLogin\(\) = run\("GitHub-Anmeldung"\) \{.*?addLog\("Angemeldet als \$\{settings\.ghUser\}"\)\n    \}\n'
+          s, n = re.subn(pattern, lambda m: NEW, s, count=1, flags=re.S)
+          assert n == 1, "githubLogin nicht gefunden"
+
+          u = rep(u, 'var token by remember { mutableStateOf("") }', 'var token by remember { mutableStateOf(s.ghToken) }')
+          u = rep(u, 'if (token.isNotBlank()) { s.ghToken = token; token = "" }', 'if (token.isNotBlank()) s.ghToken = token')
+          u = rep(u, '        else if (vm.hasToken) Text("Token gespeichert")\n        if (vm.deviceInfo.isNotBlank()) Text(vm.deviceInfo, color = MaterialTheme.colorScheme.primary)\n',
+                     '        else if (vm.hasToken) Text("Token gespeichert. Zum Prüfen auf „Mit GitHub anmelden“ tippen.")\n        if (vm.status.isNotBlank()) Text(vm.status, color = MaterialTheme.colorScheme.primary)\n')
+          u = rep(u, '        vm.addLog("Einstellungen gespeichert.")\n',
+                     '        vm.addLog("Einstellungen gespeichert.")\n        vm.note("Einstellungen gespeichert.")\n')
+          vm.write_text(s)
+          ui.write_text(u)
+          PY
+          python3 patch.py
+          rm patch.py
+
+      - name: Speichern und Build starten
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet; then echo "Nichts zu aendern."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Fix: Anmeldung zeigt Status, Token bleibt sichtbar"
+          git push origin "HEAD:$BRANCH"
+          gh workflow run build.yml
