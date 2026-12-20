@@ -1,11 +1,10 @@
-
 name: Unzip File
 
 on:
   workflow_dispatch:
     inputs:
-      zip_file:
-        description: 'Pfad zur ZIP-Datei im Repository'
+      zip_path:
+        description: 'Pfad zur ZIP-Datei im Repo'
         required: true
         default: 'DuoApp.zip'
       target_dir:
@@ -16,13 +15,20 @@ on:
 jobs:
   unzip:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout repository (SHA-256 Fix)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
 
       - name: Extract zip archive
         run: |
           mkdir -p "${{ inputs.target_dir }}"
-          unzip -o "${{ inputs.zip_file }}" -d "${{ inputs.target_dir }}"
+          unzip -o "${{ inputs.zip_path }}" -d "${{ inputs.target_dir }}"
+
