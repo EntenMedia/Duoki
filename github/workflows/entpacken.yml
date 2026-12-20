@@ -1,0 +1,62 @@
+name: Duoapp.zip entpacken
+
+on:
+  push:
+    branches: [ main, master ]
+    paths: [ 'Duoapp.zip' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  # Optional: SHA-256 der ZIP hier eintragen, dann wird sie vor dem Entpacken geprueft.
+  EXPECTED_SHA256: ""
+
+jobs:
+  entpacken:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PUSH_TOKEN || github.token }}
+
+      - name: SHA-256 anzeigen und pruefen
+        run: |
+          if [ ! -f Duoapp.zip ]; then echo "Keine Duoapp.zip vorhanden - nichts zu tun."; exit 0; fi
+          HASH=$(sha256sum Duoapp.zip | cut -d' ' -f1)
+          echo "SHA-256 Duoapp.zip: $HASH"
+          echo "SHA-256 Duoapp.zip: \`$HASH\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$EXPECTED_SHA256" ] && [ "$HASH" != "$EXPECTED_SHA256" ]; then
+            echo "::error::SHA-256 stimmt nicht ueberein. Erwartet: $EXPECTED_SHA256"
+            exit 1
+          fi
+
+      - name: Entpacken und in den Repository-Hauptordner legen
+        env:
+          HAS_PAT: ${{ secrets.PUSH_TOKEN != '' }}
+        run: |
+          [ -f Duoapp.zip ] || exit 0
+          rm -rf /tmp/x && mkdir /tmp/x
+          unzip -q Duoapp.zip -d /tmp/x
+          src=/tmp/x
+          # Liegt alles in genau einem Oberordner (z. B. DuoApp/), diesen Ordner weglassen
+          if [ "$(ls -A /tmp/x | wc -l)" = "1" ] && [ -d "/tmp/x/$(ls -A /tmp/x)" ]; then
+            src="/tmp/x/$(ls -A /tmp/x)"
+          fi
+          # Ohne eigenes Token darf GitHub keine Workflow-Dateien schreiben
+          if [ "$HAS_PAT" != "true" ]; then rm -rf "$src/.github"; fi
+          cp -a "$src"/. .
+          git rm -q -f Duoapp.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Duoapp.zip entpackt"
+          git push
+
+      - name: APK-Build starten (falls er nicht von selbst startet)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f .github/workflows/build.yml ]; then gh workflow run build.yml || true; fi
