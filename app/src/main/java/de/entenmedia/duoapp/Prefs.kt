@@ -1,0 +1,42 @@
+package de.entenmedia.duoapp
+
+import android.content.Context
+
+/** Einstellungen, privat im App-Speicher abgelegt. */
+class Prefs(ctx: Context) {
+    private val p = ctx.getSharedPreferences("duo", Context.MODE_PRIVATE)
+
+    private fun get(k: String, d: String = "") = p.getString(k, d) ?: d
+    private fun put(k: String, v: String) = p.edit().putString(k, v.trim()).apply()
+
+    var nvidiaKey: String
+        get() = get("nvKey")
+        set(v) = put("nvKey", v)
+    var nvidiaModel: String
+        get() = get("nvModel", "nvidia/nemotron-3-ultra")
+        set(v) = put("nvModel", v)
+    var rpm: Int
+        get() = p.getInt("rpm", 38).coerceIn(1, 38)
+        set(v) = p.edit().putInt("rpm", v.coerceIn(1, 38)).apply()
+    var geminiKey1: String
+        get() = get("gm1")
+        set(v) = put("gm1", v)
+    var geminiKey2: String
+        get() = get("gm2")
+        set(v) = put("gm2", v)
+    var geminiModel: String
+        get() = get("gmModel", "gemini-2.5-flash")
+        set(v) = put("gmModel", v)
+    var ghClientId: String
+        get() = get("ghClient")
+        set(v) = put("ghClient", v)
+    var ghToken: String
+        get() = get("ghToken")
+        set(v) = put("ghToken", v)
+    var ghUser: String
+        get() = get("ghUser")
+        set(v) = put("ghUser", v)
+    var repoPublic: Boolean
+        get() = p.getBoolean("repoPublic", true)
+        set(v) = p.edit().putBoolean("repoPublic", v).apply()
+}

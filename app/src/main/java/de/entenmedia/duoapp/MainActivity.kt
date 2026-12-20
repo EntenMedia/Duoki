@@ -1,0 +1,308 @@
+package de.entenmedia.duoapp
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+
+class MainActivity : ComponentActivity() {
+    private val vm: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            DuoTheme {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App(vm) }
+            }
+        }
+    }
+}
+
+/** shadcn/ui-inspirierter Stil (Zinc-Palette, dezente Rundungen). */
+@Composable
+fun DuoTheme(content: @Composable () -> Unit) {
+    val scheme = if (isSystemInDarkTheme()) darkColorScheme(
+        primary = Color(0xFFFAFAFA), onPrimary = Color(0xFF18181B),
+        secondary = Color(0xFF27272A), onSecondary = Color(0xFFFAFAFA),
+        background = Color(0xFF09090B), onBackground = Color(0xFFFAFAFA),
+        surface = Color(0xFF09090B), onSurface = Color(0xFFFAFAFA),
+        surfaceVariant = Color(0xFF27272A), onSurfaceVariant = Color(0xFFA1A1AA),
+        outline = Color(0xFF3F3F46), error = Color(0xFFEF4444)
+    ) else lightColorScheme(
+        primary = Color(0xFF18181B), onPrimary = Color(0xFFFAFAFA),
+        secondary = Color(0xFFF4F4F5), onSecondary = Color(0xFF18181B),
+        background = Color(0xFFFFFFFF), onBackground = Color(0xFF09090B),
+        surface = Color(0xFFFFFFFF), onSurface = Color(0xFF09090B),
+        surfaceVariant = Color(0xFFF4F4F5), onSurfaceVariant = Color(0xFF71717A),
+        outline = Color(0xFFE4E4E7), error = Color(0xFFEF4444)
+    )
+    MaterialTheme(
+        colorScheme = scheme,
+        shapes = Shapes(
+            small = RoundedCornerShape(6.dp),
+            medium = RoundedCornerShape(8.dp),
+            large = RoundedCornerShape(12.dp)
+        ),
+        content = content
+    )
+}
+
+@Composable
+fun App(vm: MainViewModel) {
+    var tab by remember { mutableIntStateOf(0) }
+    Scaffold(bottomBar = {
+        NavigationBar {
+            NavigationBarItem(selected = tab == 0, onClick = { tab = 0 },
+                icon = { Icon(Icons.Default.Folder, null) }, label = { Text("Projekte") })
+            NavigationBarItem(selected = tab == 1, onClick = { tab = 1 },
+                icon = { Icon(Icons.Default.Description, null) }, label = { Text("Protokoll") })
+            NavigationBarItem(selected = tab == 2, onClick = { tab = 2 },
+                icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Einstellungen") })
+        }
+    }) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            Box(Modifier.weight(1f)) {
+                when (tab) {
+                    0 -> ProjectsScreen(vm)
+                    1 -> LogScreen(vm)
+                    else -> SettingsScreen(vm)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProjectsScreen(vm: MainViewModel) {
+    val cur = vm.current
+    if (cur == null) ProjectList(vm) else ProjectDetail(vm, cur)
+}
+
+@Composable
+fun ProjectList(vm: MainViewModel) {
+    var name by remember { mutableStateOf("") }
+    var text by remember { mutableStateOf("") }
+    LazyColumn(
+        Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("DuoApp", style = MaterialTheme.typography.headlineMedium)
+            Text("Nemotron programmiert, Gemini überwacht.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        item {
+            Card {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Neues Projekt", style = MaterialTheme.typography.titleMedium)
+                    OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(),
+                        label = { Text("Projektname") }, singleLine = true)
+                    OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), minLines = 5,
+                        label = { Text("Was soll die App können? Bitte jede Funktion genau beschreiben") })
+                    Button(
+                        onClick = { vm.createProject(name, text); name = ""; text = "" },
+                        enabled = name.isNotBlank() && text.isNotBlank()
+                    ) { Text("Projekt anlegen") }
+                }
+            }
+        }
+        items(vm.projects) { p ->
+            Card(onClick = { vm.open(p) }, modifier = Modifier.fillMaxWidth()) {
+                Text(p, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
+            }
+        }
+    }
+}
+
+@Composable
+fun ProjectDetail(vm: MainViewModel, name: String) {
+    var editing by remember { mutableStateOf<PFile?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var text by remember(name) { mutableStateOf(vm.prompt) }
+    LaunchedEffect(vm.prompt) { if (text != vm.prompt) text = vm.prompt }
+
+    LazyColumn(
+        Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            TextButton(onClick = vm::close) { Text("← Zurück") }
+            Text(name, style = MaterialTheme.typography.headlineSmall)
+            Text(vm.info, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        item {
+            OutlinedTextField(text, { text = it; vm.setPrompt(it) }, Modifier.fillMaxWidth(), minLines = 4,
+                label = { Text("Beschreibung / Funktionen") })
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = vm::buildWithAi, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("1. Mit KI bauen")
+                }
+                OutlinedButton(onClick = vm::pushToGithub, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("2. Auf GitHub hochladen")
+                }
+                Button(onClick = vm::buildApk, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("3. APK auf GitHub bauen und installieren")
+                }
+                OutlinedButton(onClick = vm::installLast, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("Letzte APK installieren")
+                }
+                TextButton(onClick = { confirmDelete = true }) {
+                    Text("Projekt löschen", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        item { Text("Dateien (${vm.files.size})", style = MaterialTheme.typography.titleMedium) }
+        items(vm.files, key = { it.path }) { f ->
+            Card(onClick = { editing = f }, modifier = Modifier.fillMaxWidth()) {
+                Text(f.path, Modifier.padding(12.dp), fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+            }
+        }
+    }
+
+    editing?.let { f ->
+        FileEditor(f, onSave = { c -> vm.saveFile(f.path, c); editing = null }, onClose = { editing = null })
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Projekt löschen?") },
+            text = { Text("„$name“ wird von diesem Gerät gelöscht. Das GitHub-Repository bleibt bestehen.") },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; vm.deleteProject() }) { Text("Löschen") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") } }
+        )
+    }
+}
+
+@Composable
+fun FileEditor(f: PFile, onSave: (String) -> Unit, onClose: () -> Unit) {
+    var content by remember(f.path) { mutableStateOf(f.content) }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(f.path, style = MaterialTheme.typography.titleSmall, fontFamily = FontFamily.Monospace)
+                OutlinedTextField(
+                    content, { content = it }, Modifier.weight(1f).fillMaxWidth(),
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { onSave(content) }) { Text("Speichern") }
+                    OutlinedButton(onClick = onClose) { Text("Schließen") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LogScreen(vm: MainViewModel) {
+    val state = rememberLazyListState()
+    LaunchedEffect(vm.log.size) {
+        if (vm.log.isNotEmpty()) state.animateScrollToItem(vm.log.lastIndex)
+    }
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Row {
+            Text("Protokoll", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = vm::clearLog) { Text("Leeren") }
+        }
+        LazyColumn(Modifier.weight(1f), state = state) {
+            items(vm.log) { line ->
+                Text(line, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
+            }
+        }
+    }
+}
+
+@Composable
+fun Field(label: String, value: String, onChange: (String) -> Unit, secret: Boolean = false, number: Boolean = false) {
+    OutlinedTextField(
+        value, onChange, Modifier.fillMaxWidth(),
+        label = { Text(label) }, singleLine = true,
+        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = if (number) KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)
+        else KeyboardOptions.Default
+    )
+}
+
+@Composable
+fun SettingsScreen(vm: MainViewModel) {
+    val s = vm.settings
+    var nvKey by remember { mutableStateOf(s.nvidiaKey) }
+    var nvModel by remember { mutableStateOf(s.nvidiaModel) }
+    var rpm by remember { mutableStateOf(s.rpm.toString()) }
+    var gm1 by remember { mutableStateOf(s.geminiKey1) }
+    var gm2 by remember { mutableStateOf(s.geminiKey2) }
+    var gmModel by remember { mutableStateOf(s.geminiModel) }
+    var client by remember { mutableStateOf(s.ghClientId) }
+    var token by remember { mutableStateOf("") }
+    var isPublic by remember { mutableStateOf(s.repoPublic) }
+
+    val save = {
+        s.nvidiaKey = nvKey; s.nvidiaModel = nvModel
+        s.rpm = rpm.toIntOrNull() ?: 38
+        s.geminiKey1 = gm1; s.geminiKey2 = gm2; s.geminiModel = gmModel
+        s.ghClientId = client
+        if (token.isNotBlank()) { s.ghToken = token; token = "" }
+        s.repoPublic = isPublic
+        vm.refreshSettings()
+        vm.addLog("Einstellungen gespeichert.")
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("Einstellungen", style = MaterialTheme.typography.headlineSmall)
+
+        Text("NVIDIA Nemotron (programmiert)", style = MaterialTheme.typography.titleMedium)
+        Field("API-Schlüssel (build.nvidia.com)", nvKey, { nvKey = it }, secret = true)
+        Field("Modell-ID (aus dem NVIDIA-Katalog kopieren)", nvModel, { nvModel = it })
+        Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
+
+        Text("Google Gemini (überwacht)", style = MaterialTheme.typography.titleMedium)
+        Field("AI-Studio-Schlüssel 1", gm1, { gm1 = it }, secret = true)
+        Field("AI-Studio-Schlüssel 2 (optional, wechselt automatisch)", gm2, { gm2 = it }, secret = true)
+        Field("Gemini-Modell", gmModel, { gmModel = it })
+
+        Text("GitHub", style = MaterialTheme.typography.titleMedium)
+        Field("Client-ID der GitHub-OAuth-App (Device Flow)", client, { client = it })
+        Field("oder Token einfügen (Rechte: repo, workflow)", token, { token = it }, secret = true)
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Switch(isPublic, { isPublic = it })
+            Spacer(Modifier.width(8.dp))
+            Text("Neue Repositories öffentlich anlegen")
+        }
+        if (vm.ghUser.isNotBlank()) Text("Angemeldet als ${vm.ghUser}")
+        else if (vm.hasToken) Text("Token gespeichert")
+        if (vm.deviceInfo.isNotBlank()) Text(vm.deviceInfo, color = MaterialTheme.colorScheme.primary)
+        OutlinedButton(onClick = { save(); vm.githubLogin() }, enabled = !vm.busy) { Text("Mit GitHub anmelden") }
+
+        Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Speichern") }
+    }
+}
