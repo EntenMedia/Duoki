@@ -116,7 +116,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         files = emptyList()
     }
 
-    fun setPrompt(text: String) {
+    fun updatePrompt(text: String) {
         val name = current ?: return
         prompt = text
         val m = store.meta(name)

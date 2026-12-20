@@ -156,7 +156,7 @@ fun ProjectDetail(vm: MainViewModel, name: String) {
             Text(vm.info, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         item {
-            OutlinedTextField(text, { text = it; vm.setPrompt(it) }, Modifier.fillMaxWidth(), minLines = 4,
+            OutlinedTextField(text, { text = it; vm.updatePrompt(it) }, Modifier.fillMaxWidth(), minLines = 4,
                 label = { Text("Beschreibung / Funktionen") })
         }
         item {
