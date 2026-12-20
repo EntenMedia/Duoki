@@ -1,0 +1,25 @@
+name: Unzip File
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'Pfad zur ZIP-Datei im Repository'
+        required: true
+        default: 'DuoApp.zip'
+      target_dir:
+        description: 'Zielordner zum Entpacken'
+        required: true
+        default: 'unzipped'
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract zip archive
+        run: |
+          mkdir -p "${{ inputs.target_dir }}"
+          unzip -o "${{ inputs.zip_file }}" -d "${{ inputs.target_dir }}"
