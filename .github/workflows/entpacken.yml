@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.repository.default_branch }}
           token: ${{ secrets.PUSH_TOKEN || github.token }}
 
       - name: SHA-256 anzeigen und pruefen
@@ -41,11 +42,9 @@ jobs:
           rm -rf /tmp/x && mkdir /tmp/x
           unzip -q Duoapp.zip -d /tmp/x
           src=/tmp/x
-          # Liegt alles in genau einem Oberordner (z. B. DuoApp/), diesen Ordner weglassen
           if [ "$(ls -A /tmp/x | wc -l)" = "1" ] && [ -d "/tmp/x/$(ls -A /tmp/x)" ]; then
             src="/tmp/x/$(ls -A /tmp/x)"
           fi
-          # Ohne eigenes Token darf GitHub keine Workflow-Dateien schreiben
           if [ "$HAS_PAT" != "true" ]; then rm -rf "$src/.github"; fi
           cp -a "$src"/. .
           git rm -q -f Duoapp.zip
