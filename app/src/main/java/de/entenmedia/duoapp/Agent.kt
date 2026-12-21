@@ -39,7 +39,7 @@ class AgentHooks(
  * - Nemotron schreibt allen Code (höchstens 38 Anfragen/Minute) und bekommt die volle Beschreibung.
  */
 class Agent(private val s: Prefs, private val h: AgentHooks) {
-    private val nv = Nemotron(s)
+    private val nv = Nemotron(s) { t -> h.log(t) }
     private val gm = Gemini(s)
 
     init {

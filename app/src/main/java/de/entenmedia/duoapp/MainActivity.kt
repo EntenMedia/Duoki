@@ -30,7 +30,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -240,12 +242,15 @@ fun FileEditor(f: PFile, onSave: (String) -> Unit, onClose: () -> Unit) {
 @Composable
 fun LogScreen(vm: MainViewModel) {
     val state = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm.log.size) {
         if (vm.log.isNotEmpty()) state.animateScrollToItem(vm.log.lastIndex)
     }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row {
             Text("Protokoll", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = { clipboard.setText(AnnotatedString(vm.log.takeLast(15).joinToString("\n"))) }) { Text("Letzte kopieren") }
+            TextButton(onClick = { clipboard.setText(AnnotatedString(vm.log.joinToString("\n"))) }) { Text("Alles kopieren") }
             TextButton(onClick = vm::clearLog) { Text("Leeren") }
         }
         LazyColumn(Modifier.weight(1f), state = state) {
@@ -272,6 +277,8 @@ fun SettingsScreen(vm: MainViewModel) {
     val s = vm.settings
     var nvKey by remember { mutableStateOf(s.nvidiaKey) }
     var nvModel by remember { mutableStateOf(s.nvidiaModel) }
+    var nvAuto by remember { mutableStateOf(s.nvAuto) }
+    var modelMenu by remember { mutableStateOf(false) }
     var rpm by remember { mutableStateOf(s.rpm.toString()) }
     var gm1 by remember { mutableStateOf(s.geminiKey1) }
     var gm2 by remember { mutableStateOf(s.geminiKey2) }
@@ -284,6 +291,8 @@ fun SettingsScreen(vm: MainViewModel) {
     val save = {
         s.nvidiaKey = nvKey; s.nvidiaModel = nvModel
         s.rpm = rpm.toIntOrNull() ?: 38
+        s.nvAuto = nvAuto
+        Catalog.sticky = null
         s.geminiKey1 = gm1; s.geminiKey2 = gm2; s.geminiModel = gmModel
         s.gmRpm = gmRpm.toIntOrNull() ?: 6
         s.ghClientId = client
@@ -303,7 +312,31 @@ fun SettingsScreen(vm: MainViewModel) {
 
         Text("NVIDIA Nemotron (programmiert)", style = MaterialTheme.typography.titleMedium)
         Field("API-Schlüssel (build.nvidia.com)", nvKey, { nvKey = it }, secret = true)
-        Field("Modell-ID (aus dem NVIDIA-Katalog kopieren)", nvModel, { nvModel = it })
+        Box {
+            OutlinedButton(onClick = { modelMenu = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Modell aus der Liste wählen ▾")
+            }
+            DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
+                PRESETS.forEachIndexed { i, p ->
+                    val id = Catalog.resolve(p)
+                    val mark = if (Catalog.nvIds.isEmpty()) "" else if (id != null) "  ✓" else "  ✗ nicht im Katalog"
+                    DropdownMenuItem(
+                        text = { Text("${i + 1}. ${p.title}$mark") },
+                        enabled = id != null,
+                        onClick = {
+                            if (id != null) nvModel = id
+                            modelMenu = false
+                        }
+                    )
+                }
+            }
+        }
+        Field("Modell-ID (wird von der Liste gesetzt, oder selbst eintragen)", nvModel, { nvModel = it })
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Switch(nvAuto, { nvAuto = it })
+            Spacer(Modifier.width(8.dp))
+            Text("Bei Ausfall automatisch zum nächsten Modell wechseln")
+        }
         Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
 
         Text("Google Gemini (überwacht)", style = MaterialTheme.typography.titleMedium)
@@ -367,7 +400,10 @@ fun StatusBar(vm: MainViewModel) {
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Dot(Health.nvidia)
-                Text("NVIDIA: ${Health.nvidia.text} · $used von ${vm.settings.rpm} pro Min.", fontSize = 12.sp)
+                Text(
+                    "NVIDIA: ${Health.nvidia.text} · $used von ${vm.settings.rpm} pro Min. · ${Catalog.active(vm.settings).substringAfterLast('/')}",
+                    fontSize = 12.sp
+                )
             }
             val last = vm.log.lastOrNull()
             if (vm.busy && last != null) {

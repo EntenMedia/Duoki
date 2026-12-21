@@ -66,15 +66,18 @@ object Limits {
 
 private fun stripThink(t: String) = t.replace(Regex("(?s)<think>.*?</think>"), "")
 
-class Nemotron(private val s: Prefs) {
+class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
     suspend fun chat(system: String, user: String, maxTokens: Int = 12000): String =
         withContext(Dispatchers.IO) {
             if (s.nvidiaKey.isBlank()) throw IOException("Kein NVIDIA-Schlüssel eingetragen")
+            val chain = Catalog.chain(s)
+            var idx = chain.indexOf(Catalog.active(s)).coerceAtLeast(0)
             var lastErr = "unbekannt"
-            for (attempt in 0..5) {
+            for (attempt in 0..9) {
                 Limits.nv.acquire()
+                val model = chain[idx]
                 val body = JSONObject()
-                    .put("model", s.nvidiaModel)
+                    .put("model", model)
                     .put("temperature", 0.2)
                     .put("max_tokens", maxTokens)
                     .put(
@@ -102,8 +105,18 @@ class Nemotron(private val s: Prefs) {
                     val msg = JSONObject(text).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
                     return@withContext stripThink(if (msg.isNull("content")) "" else msg.getString("content"))
                 }
-                lastErr = "HTTP $code: ${text.take(300)}"
+                lastErr = "HTTP $code ($model): ${text.take(300)}"
                 Health.nvidia = statusForCode(code)
+                val unusable = code == 404 || (code == 400 && (
+                    text.contains("DEGRADED", true) || text.contains("cannot be invoked", true) ||
+                        text.contains("not found", true)))
+                if (unusable && s.nvAuto && idx + 1 < chain.size) {
+                    idx++
+                    Catalog.sticky = chain[idx]
+                    Catalog.stickyAt = System.currentTimeMillis()
+                    note("NVIDIA-Modell ${chain[idx - 1]} ist gerade nicht nutzbar – wechsle zu ${chain[idx]}.")
+                    continue
+                }
                 if (code == 429 || code >= 500) {
                     delay(minOf(60_000L, 5_000L shl attempt))
                     continue
@@ -171,6 +184,38 @@ class Gemini(private val s: Prefs) {
         }
 }
 
+/** true, wenn der Wert in der Liste steht – oder wenn die Liste nicht auswertbar ist (kein Fehlalarm). */
+private fun listContains(body: String, arrayKey: String, field: String, wanted: String): Boolean {
+    return try {
+        val arr = JSONObject(body).optJSONArray(arrayKey)
+        if (arr == null || arr.length() == 0) {
+            true
+        } else {
+            var found = false
+            for (i in 0 until arr.length()) {
+                if (arr.getJSONObject(i).optString(field) == wanted) found = true
+            }
+            found
+        }
+    } catch (e: Exception) {
+        true
+    }
+}
+
+private fun parseIds(body: String): List<String> {
+    return try {
+        val arr = JSONObject(body).optJSONArray("data") ?: JSONArray()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val id = arr.getJSONObject(i).optString("id")
+            if (id.isNotBlank()) out.add(id)
+        }
+        out
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
 /** Leichte Verfügbarkeitsprüfung (Modellliste), wird alle ~45 s ausgeführt, solange nichts gebaut wird. */
 suspend fun pingGemini(s: Prefs) {
     withContext(Dispatchers.IO) {
@@ -181,10 +226,15 @@ suspend fun pingGemini(s: Prefs) {
         }
         Limits.gm.acquire()
         val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
+            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
             .header("x-goog-api-key", key).get().build()
         Health.gemini = try {
-            statusForCode(Http.call(req).first)
+            val (code, body) = Http.call(req)
+            if (code == 200 && !listContains(body, "models", "name", "models/${s.geminiModel}")) {
+                Status(2, "Modell „${s.geminiModel}“ nicht gefunden – prüfen")
+            } else {
+                statusForCode(code)
+            }
         } catch (e: IOException) {
             Status(3, "offline")
         }
@@ -202,7 +252,13 @@ suspend fun pingNvidia(s: Prefs) {
             .url("https://integrate.api.nvidia.com/v1/models")
             .header("Authorization", "Bearer ${s.nvidiaKey}").get().build()
         Health.nvidia = try {
-            statusForCode(Http.call(req).first)
+            val (code, body) = Http.call(req)
+            if (code == 200) Catalog.nvIds = parseIds(body)
+            if (code == 200 && !listContains(body, "data", "id", s.nvidiaModel)) {
+                Status(2, "Modell-ID „${s.nvidiaModel}“ nicht im Katalog – prüfen")
+            } else {
+                statusForCode(code)
+            }
         } catch (e: IOException) {
             Status(3, "offline")
         }

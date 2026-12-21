@@ -3,6 +3,8 @@ package de.entenmedia.duoapp
 import android.content.Context
 
 /** Einstellungen, privat im App-Speicher abgelegt. */
+private const val NV_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("duo", Context.MODE_PRIVATE)
 
@@ -13,11 +15,14 @@ class Prefs(ctx: Context) {
         get() = get("nvKey")
         set(v) = put("nvKey", v)
     var nvidiaModel: String
-        get() = get("nvModel", "nvidia/nemotron-3-ultra")
+        get() = get("nvModel", NV_MODEL).let { if (it == "nvidia/nemotron-3-ultra") NV_MODEL else it }
         set(v) = put("nvModel", v)
     var rpm: Int
         get() = p.getInt("rpm", 38).coerceIn(1, 38)
         set(v) = p.edit().putInt("rpm", v.coerceIn(1, 38)).apply()
+    var nvAuto: Boolean
+        get() = p.getBoolean("nvAuto", true)
+        set(v) = p.edit().putBoolean("nvAuto", v).apply()
     var gmRpm: Int
         get() = p.getInt("gmRpm", 6).coerceIn(1, 15)
         set(v) = p.edit().putInt("gmRpm", v.coerceIn(1, 15)).apply()
