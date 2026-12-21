@@ -3,6 +3,13 @@ package de.entenmedia.duoapp
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,6 +45,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewAssetLoader
+import java.io.File
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
@@ -93,8 +104,10 @@ fun App(vm: MainViewModel) {
             NavigationBarItem(selected = tab == 0, onClick = { tab = 0 },
                 icon = { Icon(Icons.Default.Folder, null) }, label = { Text("Projekte") })
             NavigationBarItem(selected = tab == 1, onClick = { tab = 1 },
-                icon = { Icon(Icons.Default.Description, null) }, label = { Text("Protokoll") })
+                icon = { Icon(Icons.Default.PlayArrow, null) }, label = { Text("Fortschritt") })
             NavigationBarItem(selected = tab == 2, onClick = { tab = 2 },
+                icon = { Icon(Icons.Default.Description, null) }, label = { Text("Protokoll") })
+            NavigationBarItem(selected = tab == 3, onClick = { tab = 3 },
                 icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Einstellungen") })
         }
     }) { pad ->
@@ -104,7 +117,8 @@ fun App(vm: MainViewModel) {
             Box(Modifier.weight(1f)) {
                 when (tab) {
                     0 -> ProjectsScreen(vm)
-                    1 -> LogScreen(vm)
+                    1 -> ProgressScreen()
+                    2 -> LogScreen(vm)
                     else -> SettingsScreen(vm)
                 }
             }
@@ -122,6 +136,25 @@ fun ProjectsScreen(vm: MainViewModel) {
 fun ProjectList(vm: MainViewModel) {
     var name by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
+    var showRepos by remember { mutableStateOf(false) }
+    if (showRepos) {
+        AlertDialog(
+            onDismissRequest = { showRepos = false },
+            title = { Text("Repository von GitHub laden") },
+            text = {
+                if (vm.repos.isEmpty()) {
+                    Text(if (vm.busy) "Lade Liste …" else "Keine Repositories gefunden.")
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 400.dp)) {
+                        items(vm.repos) { r ->
+                            TextButton(onClick = { showRepos = false; vm.importRepo(r) }) { Text(r) }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showRepos = false }) { Text("Schließen") } }
+        )
+    }
     LazyColumn(
         Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -145,6 +178,13 @@ fun ProjectList(vm: MainViewModel) {
                 }
             }
         }
+        item {
+            OutlinedButton(
+                onClick = { vm.loadRepos(); showRepos = true },
+                enabled = !vm.busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Bestehendes Projekt von GitHub laden") }
+        }
         items(vm.projects) { p ->
             Card(onClick = { vm.open(p) }, modifier = Modifier.fillMaxWidth()) {
                 Text(p, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
@@ -157,6 +197,9 @@ fun ProjectList(vm: MainViewModel) {
 fun ProjectDetail(vm: MainViewModel, name: String) {
     var editing by remember { mutableStateOf<PFile?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmFresh by remember { mutableStateOf(false) }
+    var showPreview by remember { mutableStateOf(false) }
+    var wish by remember { mutableStateOf("") }
     var text by remember(name) { mutableStateOf(vm.prompt) }
     LaunchedEffect(vm.prompt) { if (text != vm.prompt) text = vm.prompt }
 
@@ -175,7 +218,10 @@ fun ProjectDetail(vm: MainViewModel, name: String) {
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { vm.buildWithAi(true) }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { if (vm.files.isEmpty()) vm.buildWithAi(true) else confirmFresh = true },
+                    enabled = !vm.busy, modifier = Modifier.fillMaxWidth()
+                ) {
                     Text("1. Mit KI bauen (neu)")
                 }
                 if (vm.resumeInfo.isNotBlank()) {
@@ -192,6 +238,26 @@ fun ProjectDetail(vm: MainViewModel, name: String) {
                 OutlinedButton(onClick = vm::installLast, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
                     Text("Letzte APK installieren")
                 }
+                if (vm.previewTarget() != null) {
+                    Button(onClick = { showPreview = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Vorschau öffnen und testen")
+                    }
+                }
+                OutlinedButton(onClick = vm::checkProject, enabled = !vm.busy && vm.files.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
+                    Text("Code prüfen (Gemini)")
+                }
+                if (vm.problems > 0) {
+                    Button(onClick = vm::fixProblems, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                        Text("Probleme beheben (${vm.problems}, Nemotron)")
+                    }
+                }
+                OutlinedTextField(wish, { wish = it }, Modifier.fillMaxWidth(), minLines = 2,
+                    label = { Text("Änderungswunsch an der KI") })
+                OutlinedButton(
+                    onClick = { vm.editWithAi(wish); wish = "" },
+                    enabled = !vm.busy && wish.isNotBlank() && vm.files.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Per KI ändern") }
                 TextButton(onClick = { confirmDelete = true }) {
                     Text("Projekt löschen", color = MaterialTheme.colorScheme.error)
                 }
@@ -205,6 +271,19 @@ fun ProjectDetail(vm: MainViewModel, name: String) {
         }
     }
 
+    if (showPreview) {
+        val target = vm.previewTarget()
+        if (target != null) PreviewDialog(target.first, target.second) { showPreview = false }
+    }
+    if (confirmFresh) {
+        AlertDialog(
+            onDismissRequest = { confirmFresh = false },
+            title = { Text("Neu bauen?") },
+            text = { Text("Alle vorhandenen Dateien dieses Projekts werden auf dem Gerät gelöscht und von der KI neu erstellt. Ein Repository auf GitHub bleibt unberührt, bis du hochlädst.") },
+            confirmButton = { TextButton(onClick = { confirmFresh = false; vm.buildWithAi(true) }) { Text("Neu bauen") } },
+            dismissButton = { TextButton(onClick = { confirmFresh = false }) { Text("Abbrechen") } }
+        )
+    }
     editing?.let { f ->
         FileEditor(f, onSave = { c -> vm.saveFile(f.path, c); editing = null }, onClose = { editing = null })
     }
@@ -415,6 +494,123 @@ fun StatusBar(vm: MainViewModel) {
         }
         if (vm.busy) {
             OutlinedButton(onClick = vm::togglePause) { Text(if (vm.paused) "▶ Fortsetzen" else "⏸ Pause") }
+        }
+    }
+}
+
+
+@Composable
+fun ProgressScreen() {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Fortschritt", style = MaterialTheme.typography.headlineSmall)
+        if (Progress.title.isBlank()) {
+            Text("Gerade läuft nichts. Starte im Projekt einen Schritt, dann siehst du hier den Stand.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Text(Progress.title, style = MaterialTheme.typography.titleMedium)
+            Text(if (Progress.active) "⏳ ${Progress.phase}" else Progress.phase)
+            if (Progress.modulesTotal > 0) {
+                val total = Progress.fraction()
+                Text("Gesamte App: ${(total * 100).toInt()} %  (${Progress.modulesDone} von ${Progress.modulesTotal} Modulen fertig)")
+                LinearProgressIndicator(progress = { total }, modifier = Modifier.fillMaxWidth())
+                if (Progress.filesTotal > 0) {
+                    Text("Aktuelles Modul: ${Progress.filesDone} von ${Progress.filesTotal} Dateien")
+                    LinearProgressIndicator(progress = { Progress.stepFraction() }, modifier = Modifier.fillMaxWidth())
+                }
+                if (Progress.detail.isNotBlank()) {
+                    Text(Progress.detail, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                }
+                if (Progress.active) {
+                    val eta = Progress.etaSeconds(now)
+                    Text(
+                        if (eta == null) "Restzeit: wird nach den ersten Dateien geschätzt"
+                        else "Restzeit: ca. ${maxOf(1L, (eta + 30) / 60)} Min. bis zur Fertigstellung (grobe Schätzung)"
+                    )
+                }
+            } else {
+                if (Progress.active) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (Progress.detail.isNotBlank()) {
+                    Text(Progress.detail, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                }
+            }
+            if (Progress.startedAt > 0L && Progress.active) {
+                Text("Laufzeit: ${(now - Progress.startedAt) / 60000} Min.", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+fun WebPreview(dir: File, start: String, onConsole: (String) -> Unit, modifier: Modifier) {
+    AndroidView(modifier = modifier, factory = { c ->
+        val loader = WebViewAssetLoader.Builder()
+            .addPathHandler("/", WebViewAssetLoader.InternalStoragePathHandler(c, dir))
+            .build()
+        WebView(c).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val u = request?.url ?: return null
+                    return loader.shouldInterceptRequest(u)
+                }
+
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    onConsole("Ladefehler: ${request?.url} – ${error?.description}")
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(m: ConsoleMessage?): Boolean {
+                    if (m != null) {
+                        onConsole("${m.messageLevel()}: ${m.message()} (${(m.sourceId() ?: "").substringAfterLast('/')}:${m.lineNumber()})")
+                    }
+                    return true
+                }
+            }
+            loadUrl("https://appassets.androidplatform.net/$start")
+        }
+    })
+}
+
+@Composable
+fun PreviewDialog(dir: File, start: String, onClose: () -> Unit) {
+    var reloadKey by remember { mutableIntStateOf(0) }
+    val console = remember { mutableStateListOf<String>() }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Vorschau", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { console.clear(); reloadKey++ }) { Text("Neu laden") }
+                    Button(onClick = onClose) { Text("Schließen") }
+                }
+                key(reloadKey) {
+                    WebPreview(dir, start, { line -> console.add(line) }, Modifier.weight(1f).fillMaxWidth())
+                }
+                Text(
+                    if (console.isEmpty()) "Konsole: keine Meldungen"
+                    else "Konsole (${console.size}):",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyColumn(Modifier.heightIn(max = 110.dp)) {
+                    items(console.takeLast(30)) { line ->
+                        Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.sp,
+                            color = if (line.startsWith("ERROR") || line.startsWith("Ladefehler")) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
         }
     }
 }

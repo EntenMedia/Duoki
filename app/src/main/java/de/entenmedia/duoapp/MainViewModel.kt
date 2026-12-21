@@ -51,6 +51,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var status by mutableStateOf("")
         private set
+    var problems by mutableStateOf(0)
+        private set
+    var repos by mutableStateOf<List<String>>(emptyList())
+        private set
 
     init {
         // Verfügbarkeit von Gemini und NVIDIA regelmäßig prüfen (nur wenn gerade nichts gebaut wird)
@@ -118,10 +122,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         paused = false
         addLog("▶ $title")
         status = "⏳ $title …"
+        Progress.begin(title)
         startWorkService()
         viewModelScope.launch {
             try {
                 block()
+                Progress.phase = "Fertig"
+                Progress.detail = ""
                 addLog("✔ Fertig: $title")
                 if (status.startsWith("⏳")) status = "✔ $title"
             } catch (e: CancellationException) {
@@ -129,7 +136,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 addLog("✖ Fehler: ${e.message ?: e.toString()}")
                 status = "✖ ${e.message ?: e.toString()}"
+                Progress.phase = "Fehler"
+                Progress.detail = e.message ?: e.toString()
             } finally {
+                Progress.active = false
                 busy = false
                 paused = false
                 stopWorkService()
@@ -142,6 +152,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val stack = plan?.optString("stack").orEmpty().ifBlank { "noch nicht gewählt" }
         val repo = m.optString("repo").ifBlank { "noch keins" }
         info = "Stack: $stack · Repository: $repo"
+        problems = m.optJSONArray("probleme")?.length() ?: 0
         val total = plan?.optJSONArray("module")?.length() ?: 0
         val fertig = plan?.optJSONArray("fertig")?.length() ?: 0
         resumeInfo = if (total > 0 && fertig < total) "Fortsetzen ($fertig von $total Modulen fertig)" else ""
@@ -251,6 +262,101 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- Bestehende Projekte ----------
+
+    fun loadRepos() = run("GitHub-Repositories laden") {
+        if (settings.ghToken.isBlank()) throw IOException("Bitte zuerst in den Einstellungen bei GitHub anmelden.")
+        repos = GitHub(settings).listRepos()
+        addLog("${repos.size} Repositories gefunden.")
+    }
+
+    fun importRepo(full: String) = run("„$full“ von GitHub laden") {
+        Progress.phase = "Download"
+        Progress.detail = full
+        val loaded = GitHub(settings).downloadRepo(full)
+        if (loaded.isEmpty()) throw IOException("Keine Textdateien im Repository gefunden.")
+        var name = full.substringAfter('/').replace(Regex("[^A-Za-z0-9_-]"), "-")
+        if (name in projects) name = "$name-${System.currentTimeMillis() % 10000}"
+        withContext(Dispatchers.IO) {
+            store.create(name, "Importiert von GitHub: $full")
+            store.writeAll(name, loaded, replace = true)
+            val m = store.meta(name)
+            m.put("repo", full)
+            m.put("imported", true)
+            val pushed = JSONObject()
+            for (f in loaded) pushed.put(f.path, "${f.content.hashCode()}:${f.content.length}")
+            m.put("pushed", pushed)
+            store.saveMeta(name, m)
+        }
+        projects = store.list()
+        open(name)
+        addLog("${loaded.size} Dateien importiert. Änderungen lädst du später mit „Auf GitHub hochladen“ zurück.")
+    }
+
+    fun checkProject() {
+        val name = current ?: return
+        run("Code prüfen") {
+            val list = withContext(Dispatchers.IO) { store.readAll(name) }
+            if (list.isEmpty()) throw IOException("Das Projekt hat noch keine Dateien.")
+            val probs = Agent(settings, hooks(name)).checkProject(list)
+            val m = store.meta(name)
+            m.put("probleme", probs)
+            store.saveMeta(name, m)
+            refreshInfo(m)
+            if (probs.length() == 0) {
+                addLog("Gemini: keine Probleme gefunden.")
+            } else {
+                for (i in 0 until probs.length()) {
+                    val o = probs.getJSONObject(i)
+                    addLog("• ${o.optString("pfad")}: ${o.optString("problem")}")
+                }
+                addLog("${probs.length()} Problem(e) gefunden. Mit „Probleme beheben“ korrigiert Nemotron sie.")
+            }
+        }
+    }
+
+    fun fixProblems() {
+        val name = current ?: return
+        run("Probleme beheben") {
+            val m = store.meta(name)
+            val probs = m.optJSONArray("probleme") ?: throw IOException("Keine gespeicherten Probleme – erst „Code prüfen“.")
+            val list = withContext(Dispatchers.IO) { store.readAll(name) }
+            val fixed = Agent(settings, hooks(name)).fixProblems(list, probs)
+            withContext(Dispatchers.IO) {
+                store.writeAll(name, fixed, replace = false)
+                m.remove("probleme")
+                store.saveMeta(name, m)
+            }
+            refreshInfo(m)
+            reloadFiles(name)
+            addLog("${fixed.size} Datei(en) korrigiert.")
+        }
+    }
+
+    fun editWithAi(instruction: String) {
+        val name = current ?: return
+        if (instruction.isBlank()) return
+        run("Änderung per KI") {
+            val list = withContext(Dispatchers.IO) { store.readAll(name) }
+            if (list.isEmpty()) throw IOException("Das Projekt hat noch keine Dateien.")
+            val changed = Agent(settings, hooks(name)).editByInstruction(list, instruction.trim())
+            withContext(Dispatchers.IO) { store.writeAll(name, changed, replace = false) }
+            reloadFiles(name)
+            addLog("${changed.size} Datei(en) geändert: ${changed.joinToString { it.path }}")
+        }
+    }
+
+    /** Ordner und Startseite für die Vorschau, falls das Projekt eine index.html enthält (Web-Technik). */
+    fun previewTarget(): Pair<File, String>? {
+        val name = current ?: return null
+        val idx = files.filter {
+            it.path.endsWith("index.html") && !it.path.startsWith("android/") && !it.path.contains("node_modules")
+        }.minByOrNull { it.path.length } ?: return null
+        val rel = idx.path
+        val parent = if (rel.contains('/')) File(store.path(name), rel.substringBeforeLast('/')) else store.path(name)
+        return Pair(parent, "index.html")
+    }
+
     // ---------- GitHub ----------
 
     fun githubLogin() = run("GitHub-Anmeldung") {
@@ -286,6 +392,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             store.saveMeta(name, m)
             addLog("Repository: https://github.com/$repo")
         }
+        Progress.phase = "GitHub"
+        Progress.detail = "Dateien werden hochgeladen"
         val localFiles = withContext(Dispatchers.IO) { store.readAll(name) }
         val res = gh.push(repo, localFiles, m.optJSONObject("pushed") ?: JSONObject()) { t -> addLog(t) }
         if (res.sha != null) {
@@ -316,8 +424,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val repo = store.meta(name).getString("repo")
                 val gh = GitHub(settings)
                 addLog("Warte auf den GitHub-Build (Runde $round) …")
-                val result = gh.waitForRun(repo, sha) { t -> addLog(t) }
+                Progress.phase = "APK-Build auf GitHub (Runde $round)"
+                Progress.detail = "wartet auf GitHub"
+                val result = gh.waitForRun(repo, sha) { t ->
+                    addLog(t)
+                    Progress.detail = t
+                }
                 if (result.optString("conclusion") == "success") {
+                    Progress.phase = "APK herunterladen und installieren"
                     val apk = gh.downloadApk(repo, result.getLong("id"), apkFile(name))
                     addLog("APK heruntergeladen (${apk.length() / 1024} KB).")
                     install(apk)

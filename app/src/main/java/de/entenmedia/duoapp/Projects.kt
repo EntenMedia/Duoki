@@ -16,6 +16,8 @@ class ProjectStore(ctx: Context) {
     private val root = File(ctx.filesDir, "projects").apply { mkdirs() }
 
     private fun dir(n: String) = File(root, n)
+
+    fun path(n: String): File = dir(n)
     private fun metaFile(n: String) = File(root, "$n.meta.json")
 
     fun list(): List<String> =

@@ -143,6 +143,52 @@ class GitHub(private val s: Prefs) {
         PushResult(sha, newPushed)
     }
 
+    // ---------- Bestehende Projekte ----------
+
+    suspend fun listRepos(): List<String> = io {
+        val out = mutableListOf<String>()
+        for (page in 1..3) {
+            val (code, text) = raw("GET", "/user/repos?per_page=100&sort=updated&page=$page")
+            if (code !in 200..299) throw IOException("GitHub $code: ${text.take(300)}")
+            val arr = JSONArray(text)
+            for (i in 0 until arr.length()) out.add(arr.getJSONObject(i).getString("full_name"))
+            if (arr.length() < 100) break
+        }
+        out
+    }
+
+    private fun isBinary(b: ByteArray): Boolean {
+        val n = minOf(b.size, 2000)
+        for (i in 0 until n) if (b[i].toInt() == 0) return true
+        return false
+    }
+
+    /** Lädt alle Textdateien (bis 500 KB) des Standard-Zweigs als ZIP in einem Aufruf. */
+    suspend fun downloadRepo(full: String): List<PFile> = io {
+        val branch = api("GET", "/repos/$full").getString("default_branch")
+        val req = Request.Builder().url("https://api.github.com/repos/$full/zipball/$branch")
+            .header("Authorization", "Bearer ${s.ghToken}")
+            .header("Accept", "application/vnd.github+json").get().build()
+        val out = mutableListOf<PFile>()
+        Http.client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw IOException("Download ${r.code}")
+            ZipInputStream(r.body!!.byteStream()).use { z ->
+                var e = z.nextEntry
+                while (e != null) {
+                    if (!e.isDirectory) {
+                        val name = e.name.substringAfter('/')
+                        val bytes = z.readBytes()
+                        if (cleanPath(name) != null && bytes.size < 500_000 && !isBinary(bytes)) {
+                            out.add(PFile(name, String(bytes, Charsets.UTF_8)))
+                        }
+                    }
+                    e = z.nextEntry
+                }
+            }
+        }
+        out
+    }
+
     // ---------- Build / APK ----------
 
     suspend fun waitForRun(full: String, sha: String, status: (String) -> Unit): JSONObject {

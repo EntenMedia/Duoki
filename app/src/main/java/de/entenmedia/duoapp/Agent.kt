@@ -53,7 +53,10 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val coder = "Du bist ein erfahrener Android-Entwickler. Gib ausschließlich den vollständigen Inhalt der " +
         "angeforderten Datei aus – ohne Erklärung und ohne Markdown-Zäune. Der Code muss kompilieren, vollständig sein, " +
         "ohne Platzhalter und ohne TODOs; jede geplante Funktion muss wirklich implementiert sein und funktionieren. " +
-        "Die App muss auf Handy, Tablet und Android TV laufen (TV: Leanback-Launcher, Fokus-Bedienung per Fernbedienung)."
+        "Die App muss auf Handy, Tablet und Android TV laufen (TV: Leanback-Launcher, Fokus-Bedienung per Fernbedienung). " +
+        "Bei Web-Technik (Capacitor): alle Web-Dateien liegen in www/ (index.html als Einstieg), nur HTML, CSS und " +
+        "JavaScript ohne Build-Werkzeuge, Tailwind CSS über das Script https://cdn.tailwindcss.com, Stil wie shadcn/ui, " +
+        "relative Pfade, keine Module von fremden Servern außer Tailwind."
 
     private fun log(t: String) = h.log(t)
 
@@ -81,6 +84,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         }
         val done = plan.optJSONArray("fertig") ?: JSONArray().also { plan.put("fertig", it) }
         val modules = plan.getJSONArray("module")
+        Progress.startRun(modules.length(), done.length())
         for (i in 0 until modules.length()) {
             val m = modules.getJSONObject(i)
             val name = m.optString("name")
@@ -89,21 +93,33 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 continue
             }
             log("Modul ${i + 1}/${modules.length()}: $name")
+            Progress.phase = "Modul ${i + 1} von ${modules.length()}: $name"
+            Progress.detail = "Dateiliste wird geplant"
             val mine = buildModule(prompt, plan, m, files)
             for (f in mine) {
                 files.removeAll { it.path == f.path }
                 files.add(f)
             }
             done.put(name)
+            Progress.modulesDone = done.length()
+            Progress.filesTotal = 0
+            Progress.filesDone = 0
             h.save(mine, plan)
         }
+        Progress.phase = "Abschlussprüfung"
+        Progress.detail = "Gemini prüft, ob alle Module zusammenpassen"
 
         log("Gemini prüft zum Schluss, ob die Module zusammenpassen …")
         val changed = finalCheck(plan, files)
         if (changed.isNotEmpty()) h.save(changed, plan)
 
         if (files.none { it.path.startsWith(".github/workflows/") }) {
-            val yml = if (plan.optString("stack").contains("flutter", ignoreCase = true)) Templates.flutter else Templates.gradle
+            val st = plan.optString("stack")
+            val yml = when {
+                st.contains("flutter", ignoreCase = true) -> Templates.flutter
+                st.contains("capacitor", ignoreCase = true) -> Templates.capacitor
+                else -> Templates.gradle
+            }
             val wf = PFile(".github/workflows/build.yml", yml)
             files.add(wf)
             h.save(listOf(wf), plan)
@@ -127,6 +143,42 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return work.filter { it.path in changed }
     }
 
+    // ---------- Bestehende Projekte ----------
+
+    private val existingPlan = JSONObject().put("stack", "(bestehendes Projekt)").put("kurzfassung", "")
+
+    /** Gemini prüft ein bestehendes Projekt in kleinen Häppchen und liefert die gefundenen Probleme. */
+    suspend fun checkProject(files: List<PFile>): JSONArray {
+        val m = JSONObject().put("name", "Gesamtprojekt").put("ziel", "Bestehendes Projekt auf Fehler prüfen")
+        Progress.phase = "Prüfung des Projekts"
+        Progress.detail = "Gemini prüft ${files.size} Dateien in Häppchen"
+        return review(existingPlan, m, files, files)
+    }
+
+    /** Nemotron behebt die gespeicherten Probleme; zurück kommen nur geänderte oder neue Dateien. */
+    suspend fun fixProblems(files: List<PFile>, probs: JSONArray): List<PFile> {
+        val work = files.map { PFile(it.path, it.content) }.toMutableList()
+        Progress.phase = "Probleme beheben"
+        val changed = applyProblems(work, probs, existingPlan)
+        return work.filter { it.path in changed }
+    }
+
+    /** Gemini bestimmt, welche Dateien für den Änderungswunsch angefasst werden, Nemotron schreibt sie um. */
+    suspend fun editByInstruction(files: List<PFile>, instruction: String): List<PFile> {
+        val work = files.map { PFile(it.path, it.content) }.toMutableList()
+        Progress.phase = "Änderung per KI"
+        Progress.detail = "Gemini bestimmt die betroffenen Dateien"
+        val overview = work.joinToString("\n") { "=== ${it.path} ===\n${it.content.take(2500)}" }.take(60_000)
+        val q = "Änderungswunsch des Nutzers: $instruction\n\nDateien des Projekts (gekürzt):\n$overview\n\n" +
+            "Bestimme, welche Dateien geändert oder neu angelegt werden müssen, und beschreibe pro Datei genau, was zu tun ist. " +
+            "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"was geändert werden soll\",\"loesung\":\"wie\"}]}"
+        val probs = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
+        if (probs.length() == 0) throw IOException("Gemini fand keine Datei, die dafür geändert werden müsste")
+        Progress.detail = "Nemotron schreibt ${probs.length()} Datei(en) um"
+        val changed = applyProblems(work, probs, existingPlan)
+        return work.filter { it.path in changed }
+    }
+
     // ---------- Planung ----------
 
     private suspend fun compress(prompt: String): String {
@@ -145,13 +197,15 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         val plan = extractJson(
             gmAsk(
                 "Kurzfassung der gewünschten App:\n$brief\n\n" +
-                    "Wähle selbst die passende Programmiersprache bzw. das Framework für eine ECHTE Android-App (APK) " +
-                    "für Handy, Tablet und Android TV (z. B. natives Kotlin mit Jetpack Compose, Flutter, React Native, " +
-                    "Capacitor) und begründe kurz. Teile die App in 4 bis 12 Module (Arbeitspakete). Das erste Modul " +
-                    "ist immer das Grundgerüst (Gradle-Dateien, Manifest, Ressourcen, Theme). Pro Modul nur Name und " +
-                    "ein Satz Ziel; keine Dateien aufzählen. Bei Web-Technik: Tailwind CSS und shadcn/ui-Stil. Bei " +
-                    "jedem anderen Stack als Gradle oder Flutter gehört .github/workflows/build.yml (Artefakt 'apk') ins " +
-                    "Grundgerüst-Ziel.\n" +
+                    "Baue eine ECHTE Android-App (APK) für Handy, Tablet und Android TV. Nimm STANDARDMÄSSIG Web-Technik " +
+                    "(HTML, CSS, JavaScript) verpackt mit Capacitor 6, weil der Nutzer das Ergebnis dann sofort in einer " +
+                    "Vorschau sehen und testen kann (Stack-Name: \"Capacitor\"). Nur wenn die App zwingend Gerätefunktionen " +
+                    "braucht, die Web nicht kann, wähle natives Kotlin mit Jetpack Compose (dann Stack-Name \"Kotlin\") " +
+                    "oder Flutter. Begründe kurz. Teile die App in 4 bis 12 Module (Arbeitspakete). Das erste Modul ist " +
+                    "immer das Grundgerüst; bei Capacitor: package.json (Abhängigkeiten @capacitor/core und " +
+                    "@capacitor/android in Version ^6.2.0, @capacitor/cli ^6.2.0 als devDependency), capacitor.config.json " +
+                    "(appId, appName, webDir \"www\") und www/index.html; bei Kotlin: Gradle-Dateien, Manifest, " +
+                    "Ressourcen, Theme. Pro Modul nur Name und ein Satz Ziel; keine Dateien aufzählen.\n" +
                     "JSON: {\"stack\":\"...\",\"grund\":\"...\",\"module\":[{\"name\":\"...\",\"ziel\":\"...\"}]}"
             )
         )
@@ -173,14 +227,19 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         val name = m.optString("name")
         val list = listFiles(prompt, plan, m, all)
         val mine = mutableListOf<PFile>()
+        Progress.filesTotal = list.size
+        Progress.filesDone = 0
         for ((i, pz) in list.withIndex()) {
             val path = pz.first
             log("Nemotron schreibt ${i + 1}/${list.size}: $path")
+            Progress.detail = "Datei ${i + 1} von ${list.size}: $path"
             mine.add(PFile(path, writeFile(prompt, plan, m, all + mine, path, pz.second)))
+            Progress.filesDone = i + 1
         }
         var toCheck: List<PFile> = mine
         for (round in 1..2) {
             log("Gemini prüft Modul „$name“ (Runde $round) …")
+            Progress.detail = "Gemini prüft das Modul (Runde $round)"
             val probs = review(plan, m, toCheck, all + mine)
             if (probs.length() == 0) {
                 log("Gemini: keine Probleme.")
@@ -208,7 +267,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "Module:\n$overview\n\nBereits vorhandene Dateien:\n$known\n\n" +
             "Liste ALLE Dateien auf, die für das Modul „${m.optString("name")}“ (${m.optString("ziel")}) neu erstellt " +
             "werden müssen, damit es vollständig funktioniert und mit den anderen Modulen zusammenpasst. Keine " +
-            "Binärdateien, keine bereits vorhandenen Dateien. " +
+            "Binärdateien, keine bereits vorhandenen Dateien. Bei Capacitor keinen android/-Ordner und keine " +
+            "Workflow-Datei anlegen (beides entsteht automatisch im Build). " +
             "Nur JSON: {\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\"}]}"
         var lastErr = ""
         for (attempt in 1..2) {

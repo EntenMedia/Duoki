@@ -12,12 +12,25 @@ android {
         applicationId = "de.entenmedia.duoapp"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "1.0"
     }
 
+    signingConfigs {
+        create("duo") {
+            storeFile = file("duoapp.jks")
+            storePassword = "l0ymIyLsIjsGnIWeENqopvJj"
+            keyAlias = "duoapp"
+            keyPassword = "l0ymIyLsIjsGnIWeENqopvJj"
+        }
+    }
+
     buildTypes {
-        release { isMinifyEnabled = false }
+        debug { signingConfig = signingConfigs.getByName("duo") }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("duo")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -35,6 +48,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.webkit:webkit:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
