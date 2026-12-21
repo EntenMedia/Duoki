@@ -1,13 +1,14 @@
 package de.entenmedia.duoapp
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
 fun extractJson(s: String): JSONObject {
     val a = s.indexOf('{')
     val b = s.lastIndexOf('}')
-    if (a < 0 || b <= a) throw IOException("Keine gültige JSON-Antwort: ${s.take(200)}")
+    if (a < 0 || b <= a) throw JSONException("Keine gültige JSON-Antwort: ${s.take(200)}")
     return JSONObject(s.substring(a, b + 1))
 }
 
@@ -23,15 +24,28 @@ fun stripFence(t0: String): String {
 
 data class GenResult(val files: List<PFile>, val plan: JSONObject)
 
+class AgentHooks(
+    val log: (String) -> Unit,
+    /** Wartet, solange pausiert ist. */
+    val gate: suspend () -> Unit,
+    /** Sichert Dateien und Fortschritt sofort (Wiederaufnahme nach Unterbrechung). */
+    val save: suspend (List<PFile>, JSONObject) -> Unit
+)
+
 /**
- * Arbeitsteilung: Gemini (Supervisor) plant und prüft mit möglichst wenigen Anfragen,
- * Nemotron schreibt und korrigiert den gesamten Code (hart auf max. 38 Anfragen/Minute begrenzt).
+ * Schrittweise Arbeitsteilung:
+ * - Gemini bekommt nur kleine Häppchen (Kurzfassung, dann je Modul nur dessen Dateien) und höchstens
+ *   wenige Anfragen pro Minute.
+ * - Nemotron schreibt allen Code (höchstens 38 Anfragen/Minute) und bekommt die volle Beschreibung.
  */
-class Agent(private val s: Prefs, private val log: (String) -> Unit) {
+class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val nv = Nemotron(s)
     private val gm = Gemini(s)
 
-    init { Limits.nv.max = s.rpm.coerceIn(1, 38) }
+    init {
+        Limits.nv.max = s.rpm.coerceIn(1, 38)
+        Limits.gm.max = s.gmRpm.coerceIn(1, 15)
+    }
 
     private val supervisor = "Du bist der Supervisor in der App DuoApp. Du planst und prüfst nur; die gesamte " +
         "Programmierarbeit macht ein anderes Modell (Nemotron). Antworte ausschließlich mit gültigem JSON ohne Markdown."
@@ -41,73 +55,184 @@ class Agent(private val s: Prefs, private val log: (String) -> Unit) {
         "ohne Platzhalter und ohne TODOs; jede geplante Funktion muss wirklich implementiert sein und funktionieren. " +
         "Die App muss auf Handy, Tablet und Android TV laufen (TV: Leanback-Launcher, Fokus-Bedienung per Fernbedienung)."
 
-    suspend fun generate(prompt: String): GenResult {
-        log("Gemini plant das Projekt und wählt Sprache/Framework …")
-        val plan = extractJson(
-            gm.ask(
-                supervisor,
-                "Aufgabe des Nutzers (jede genannte Funktion muss enthalten sein, nichts weglassen):\n$prompt\n\n" +
-                    "Wähle selbst die passende Programmiersprache bzw. das passende Framework für eine ECHTE Android-App " +
-                    "(APK) für Handy, Tablet und Android TV (z. B. natives Kotlin mit Jetpack Compose, Java, Flutter, " +
-                    "React Native, Capacitor) und begründe die Wahl. Bei Web-Technik: Tailwind CSS und shadcn/ui-Stil. " +
-                    "Plane ALLE Dateien für einen fehlerfreien Build (settings.gradle.kts, build.gradle.kts, " +
-                    "app/build.gradle.kts, AndroidManifest.xml, Ressourcen, Quellcode). Keine Binärdateien. " +
-                    "Die CI-Workflow-Datei für Gradle und Flutter wird automatisch ergänzt; bei jedem anderen Stack " +
-                    "plane .github/workflows/build.yml mit ein (Artefakt-Name 'apk').\n" +
-                    "JSON: {\"stack\":\"...\",\"grund\":\"...\",\"anforderungen\":[\"jede einzelne Funktion\"]," +
-                    "\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\"}]}",
-                json = true
-            )
-        )
-        log("Gewählt: ${plan.optString("stack")} – ${plan.optString("grund")}")
-        val list = plan.optJSONArray("dateien") ?: throw IOException("Der Plan enthält keine Dateien")
-        val files = mutableListOf<PFile>()
-        for (i in 0 until list.length()) {
-            val o = list.getJSONObject(i)
-            val path = cleanPath(o.optString("pfad")) ?: continue
-            log("Nemotron schreibt ${i + 1}/${list.length()}: $path")
-            files += PFile(path, writeFile(plan, files, path, o.optString("zweck")))
-        }
-        addWorkflow(files, plan.optString("stack"))
+    private fun log(t: String) = h.log(t)
 
-        for (round in 1..3) {
-            log("Gemini prüft den Code (Runde $round) …")
-            val probs = review(plan, files)
-            if (probs.length() == 0) {
-                log("Gemini: keine Probleme gefunden.")
-                break
+    private suspend fun nvChat(system: String, user: String): String {
+        h.gate()
+        return nv.chat(system, user)
+    }
+
+    private suspend fun gmAsk(user: String): String {
+        h.gate()
+        return gm.ask(supervisor, user, json = true)
+    }
+
+    // ---------- Hauptablauf ----------
+
+    suspend fun generate(prompt: String, saved: JSONObject?, existing: List<PFile>): GenResult {
+        val files = existing.map { PFile(it.path, it.content) }.toMutableList()
+        val plan: JSONObject
+        if (saved != null && saved.optJSONArray("module") != null) {
+            plan = saved
+            log("Fortsetzen mit dem gesicherten Plan.")
+        } else {
+            plan = makePlan(prompt)
+            h.save(emptyList(), plan)
+        }
+        val done = plan.optJSONArray("fertig") ?: JSONArray().also { plan.put("fertig", it) }
+        val modules = plan.getJSONArray("module")
+        for (i in 0 until modules.length()) {
+            val m = modules.getJSONObject(i)
+            val name = m.optString("name")
+            if (contains(done, name)) {
+                log("Modul ${i + 1}/${modules.length()} „$name“ ist schon fertig.")
+                continue
             }
-            log("Gemini fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
-            applyProblems(files, probs, plan)
+            log("Modul ${i + 1}/${modules.length()}: $name")
+            val mine = buildModule(prompt, plan, m, files)
+            for (f in mine) {
+                files.removeAll { it.path == f.path }
+                files.add(f)
+            }
+            done.put(name)
+            h.save(mine, plan)
+        }
+
+        log("Gemini prüft zum Schluss, ob die Module zusammenpassen …")
+        val changed = finalCheck(plan, files)
+        if (changed.isNotEmpty()) h.save(changed, plan)
+
+        if (files.none { it.path.startsWith(".github/workflows/") }) {
+            val yml = if (plan.optString("stack").contains("flutter", ignoreCase = true)) Templates.flutter else Templates.gradle
+            val wf = PFile(".github/workflows/build.yml", yml)
+            files.add(wf)
+            h.save(listOf(wf), plan)
         }
         return GenResult(files, plan)
     }
 
-    /** Wertet ein fehlgeschlagenes CI-Log aus und liefert nur die geänderten/neuen Dateien zurück. */
+    /** Wertet ein fehlgeschlagenes CI-Log aus und liefert nur geänderte/neue Dateien zurück. */
     suspend fun fixFromBuildLog(files: List<PFile>, buildLog: String, plan: JSONObject): List<PFile> {
         val work = files.map { PFile(it.path, it.content) }.toMutableList()
-        val q = "Der Android-Build auf GitHub ist fehlgeschlagen. Ende des Logs:\n$buildLog\n\nDateien:\n${dump(work)}\n\n" +
+        val rel = relevant(work, buildLog)
+        val q = "Der Android-Build auf GitHub ist fehlgeschlagen. Ende des Logs:\n${buildLog.takeLast(8000)}\n\n" +
+            "Alle Dateien im Projekt:\n${work.joinToString("\n") { "- ${it.path}" }.take(6000)}\n\n" +
+            "Betroffene Dateien:\n${dump(rel)}\n\n" +
             "Finde die konkreten Ursachen (fehlende Importe, falsche Versionen, fehlende Dateien/Ressourcen, Syntaxfehler) " +
             "und nenne für jede Datei das Problem und die Lösung. " +
             "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]}"
-        val probs = extractJson(gm.ask(supervisor, q, json = true)).optJSONArray("probleme") ?: JSONArray()
+        val probs = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
         if (probs.length() == 0) throw IOException("Gemini fand im Build-Log keine behebbare Ursache")
         val changed = applyProblems(work, probs, plan)
         return work.filter { it.path in changed }
     }
 
-    // ---------- intern ----------
+    // ---------- Planung ----------
 
-    private fun addWorkflow(files: MutableList<PFile>, stack: String) {
-        if (files.any { it.path.startsWith(".github/workflows/") }) return
-        val yml = if (stack.contains("flutter", ignoreCase = true)) Templates.flutter else Templates.gradle
-        files += PFile(".github/workflows/build.yml", yml)
+    private suspend fun compress(prompt: String): String {
+        log("Die Beschreibung ist lang – Nemotron erstellt eine Kurzfassung für Gemini …")
+        val r = nvChat(
+            "Du fasst Projektbeschreibungen knapp zusammen. Gib nur den Text aus.",
+            "Fasse diese App-Beschreibung auf höchstens 1200 Zeichen zusammen: Zweck, Plattformen, Sprache/Technik " +
+                "falls genannt und ALLE Funktionen als kurze Stichpunkte. Keine Details, nichts weglassen.\n\n$prompt"
+        )
+        return stripFence(r).take(1500)
     }
 
-    private fun dump(files: List<PFile>): String =
-        files.joinToString("\n") { "=== ${it.path} ===\n${it.content.take(12000)}" }.take(400_000)
+    private suspend fun makePlan(prompt: String): JSONObject {
+        val brief = if (prompt.length > 1500) compress(prompt) else prompt
+        log("Gemini erhält nur die Kurzfassung (${brief.length} Zeichen) und wählt Sprache/Framework …")
+        val plan = extractJson(
+            gmAsk(
+                "Kurzfassung der gewünschten App:\n$brief\n\n" +
+                    "Wähle selbst die passende Programmiersprache bzw. das Framework für eine ECHTE Android-App (APK) " +
+                    "für Handy, Tablet und Android TV (z. B. natives Kotlin mit Jetpack Compose, Flutter, React Native, " +
+                    "Capacitor) und begründe kurz. Teile die App in 4 bis 12 Module (Arbeitspakete). Das erste Modul " +
+                    "ist immer das Grundgerüst (Gradle-Dateien, Manifest, Ressourcen, Theme). Pro Modul nur Name und " +
+                    "ein Satz Ziel; keine Dateien aufzählen. Bei Web-Technik: Tailwind CSS und shadcn/ui-Stil. Bei " +
+                    "jedem anderen Stack als Gradle oder Flutter gehört .github/workflows/build.yml (Artefakt 'apk') ins " +
+                    "Grundgerüst-Ziel.\n" +
+                    "JSON: {\"stack\":\"...\",\"grund\":\"...\",\"module\":[{\"name\":\"...\",\"ziel\":\"...\"}]}"
+            )
+        )
+        if ((plan.optJSONArray("module")?.length() ?: 0) == 0) throw IOException("Der Plan enthält keine Module")
+        plan.put("kurzfassung", brief)
+        plan.put("fertig", JSONArray())
+        log("Gewählt: ${plan.optString("stack")} – ${plan.optString("grund")}")
+        return plan
+    }
 
-    private suspend fun writeFile(plan: JSONObject, done: List<PFile>, path: String, purpose: String): String {
+    // ---------- Module ----------
+
+    private fun contains(arr: JSONArray, v: String): Boolean {
+        for (i in 0 until arr.length()) if (arr.optString(i) == v) return true
+        return false
+    }
+
+    private suspend fun buildModule(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<PFile> {
+        val name = m.optString("name")
+        val list = listFiles(prompt, plan, m, all)
+        val mine = mutableListOf<PFile>()
+        for ((i, pz) in list.withIndex()) {
+            val path = pz.first
+            log("Nemotron schreibt ${i + 1}/${list.size}: $path")
+            mine.add(PFile(path, writeFile(prompt, plan, m, all + mine, path, pz.second)))
+        }
+        var toCheck: List<PFile> = mine
+        for (round in 1..2) {
+            log("Gemini prüft Modul „$name“ (Runde $round) …")
+            val probs = review(plan, m, toCheck, all + mine)
+            if (probs.length() == 0) {
+                log("Gemini: keine Probleme.")
+                break
+            }
+            log("Gemini fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
+            val work = (all + mine).toMutableList()
+            val changed = applyProblems(work, probs, plan)
+            for (p in changed) {
+                val f = work.first { it.path == p }
+                if (mine.none { it.path == p }) mine.add(f)
+            }
+            toCheck = mine.filter { it.path in changed }
+        }
+        return mine
+    }
+
+    private suspend fun listFiles(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Pair<String, String>> {
+        val modules = plan.getJSONArray("module")
+        val overview = (0 until modules.length()).joinToString("\n") {
+            "- ${modules.getJSONObject(it).optString("name")}: ${modules.getJSONObject(it).optString("ziel")}"
+        }
+        val known = all.joinToString("\n") { "- ${it.path}" }
+        val user = "Vollständige Projektbeschreibung:\n${prompt.take(30000)}\n\nStack: ${plan.optString("stack")}\n" +
+            "Module:\n$overview\n\nBereits vorhandene Dateien:\n$known\n\n" +
+            "Liste ALLE Dateien auf, die für das Modul „${m.optString("name")}“ (${m.optString("ziel")}) neu erstellt " +
+            "werden müssen, damit es vollständig funktioniert und mit den anderen Modulen zusammenpasst. Keine " +
+            "Binärdateien, keine bereits vorhandenen Dateien. " +
+            "Nur JSON: {\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\"}]}"
+        var lastErr = ""
+        for (attempt in 1..2) {
+            try {
+                val arr = extractJson(nvChat("Du planst Projektdateien. Antworte ausschließlich mit gültigem JSON.", user))
+                    .optJSONArray("dateien") ?: JSONArray()
+                val out = mutableListOf<Pair<String, String>>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val p = cleanPath(o.optString("pfad")) ?: continue
+                    if (all.none { it.path == p }) out.add(Pair(p, o.optString("zweck")))
+                }
+                if (out.isNotEmpty()) return out
+                lastErr = "leere Dateiliste"
+            } catch (e: JSONException) {
+                lastErr = e.message ?: "JSON"
+            }
+        }
+        throw IOException("Nemotron lieferte keine brauchbare Dateiliste für „${m.optString("name")}“: $lastErr")
+    }
+
+    private suspend fun writeFile(
+        prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, path: String, purpose: String
+    ): String {
         val ctx = buildString {
             var total = 0
             for (f in done) {
@@ -119,18 +244,84 @@ class Agent(private val s: Prefs, private val log: (String) -> Unit) {
                 total += f.content.length
             }
         }
-        val user = "Projektplan:\n$plan\n\nBereits geschriebene Dateien:\n$ctx\n" +
+        val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\nStack: ${plan.optString("stack")}\n" +
+            "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n\n" +
+            "Bereits geschriebene Dateien:\n$ctx\n" +
             "Schreibe jetzt vollständig die Datei: $path\nZweck: $purpose"
-        return stripFence(nv.chat(coder, user))
+        return stripFence(nvChat(coder, user))
     }
 
-    private suspend fun review(plan: JSONObject, files: List<PFile>): JSONArray {
-        val q = "Stack: ${plan.optString("stack")}\nAnforderungen: ${plan.optJSONArray("anforderungen")}\n\n" +
-            "Dateien:\n${dump(files)}\n\n" +
-            "Prüfe streng: Fehlt eine geforderte Funktion? Gibt es Compile-Fehler, fehlende Importe, Dateien oder " +
-            "Ressourcen, falsche Manifest-Einträge, fehlende TV-Tauglichkeit, Platzhalter/TODOs oder abgeschnittene Dateien? " +
-            "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles korrekt ist."
-        return extractJson(gm.ask(supervisor, q, json = true)).optJSONArray("probleme") ?: JSONArray()
+    // ---------- Prüfung in kleinen Häppchen ----------
+
+    private fun dump(files: List<PFile>): String =
+        files.joinToString("\n") { "=== ${it.path} ===\n${it.content.take(12000)}" }.take(60_000)
+
+    private fun chunks(files: List<PFile>, limit: Int): List<List<PFile>> {
+        val out = mutableListOf<List<PFile>>()
+        var cur = mutableListOf<PFile>()
+        var size = 0
+        for (f in files) {
+            val n = minOf(f.content.length, 12000)
+            if (size + n > limit && cur.isNotEmpty()) {
+                out.add(cur)
+                cur = mutableListOf()
+                size = 0
+            }
+            cur.add(f)
+            size += n
+        }
+        if (cur.isNotEmpty()) out.add(cur)
+        return out
+    }
+
+    private suspend fun review(plan: JSONObject, m: JSONObject, check: List<PFile>, all: List<PFile>): JSONArray {
+        val head = "Stack: ${plan.optString("stack")}\n" +
+            "Gesamtziel (Kurzfassung): ${plan.optString("kurzfassung").take(1500)}\n" +
+            "Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
+            "Alle Dateien im Projekt:\n${all.joinToString("\n") { "- ${it.path}" }.take(8000)}\n\n"
+        val out = JSONArray()
+        for (chunk in chunks(check, 50_000)) {
+            val q = head + "Zu prüfende Dateien:\n${dump(chunk)}\n\n" +
+                "Prüfe streng: Fehlt eine Funktion des Moduls? Gibt es Compile-Fehler, fehlende Importe, Dateien oder " +
+                "Ressourcen, falsche Manifest-Einträge, Platzhalter/TODOs oder abgeschnittene Dateien? " +
+                "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles korrekt ist."
+            val arr = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
+            for (i in 0 until arr.length()) out.put(arr.getJSONObject(i))
+        }
+        return out
+    }
+
+    private suspend fun finalCheck(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
+        val key = files.filter {
+            it.path.endsWith("build.gradle.kts") || it.path.endsWith("build.gradle") ||
+                it.path.startsWith("settings.gradle") || it.path.endsWith("AndroidManifest.xml") ||
+                it.path == "pubspec.yaml" || it.path == "package.json"
+        }
+        val q = "Stack: ${plan.optString("stack")}\nKurzfassung: ${plan.optString("kurzfassung").take(1500)}\n\n" +
+            "Alle Dateien:\n${files.joinToString("\n") { "- ${it.path}" }.take(12000)}\n\n" +
+            "Wichtige Konfigurationsdateien (gekürzt):\n" +
+            key.joinToString("\n") { "=== ${it.path} ===\n${it.content.take(5000)}" }.take(40_000) + "\n\n" +
+            "Passen die Module zusammen? Prüfe fehlende Dateien, fehlende Abhängigkeiten, nicht deklarierte Activities/" +
+            "Berechtigungen und Verweise auf nicht vorhandene Klassen oder Ressourcen. " +
+            "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles passt."
+        val probs = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
+        if (probs.length() == 0) {
+            log("Gemini: alles passt zusammen.")
+            return emptyList()
+        }
+        log("Gemini fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
+        val changed = applyProblems(files, probs, plan)
+        return files.filter { it.path in changed }
+    }
+
+    private fun relevant(files: List<PFile>, buildLog: String): List<PFile> {
+        val names = Regex("""[\w./\\-]+\.(?:kt|java|xml|kts|gradle|dart|json|yaml|yml)""")
+            .findAll(buildLog).map { it.value.replace('\\', '/').substringAfterLast('/') }.toSet()
+        val hit = files.filter {
+            it.path.substringAfterLast('/') in names ||
+                it.path.endsWith("build.gradle.kts") || it.path.endsWith("AndroidManifest.xml")
+        }
+        return if (hit.isEmpty()) files.take(10) else hit
     }
 
     private suspend fun applyProblems(files: MutableList<PFile>, probs: JSONArray, plan: JSONObject): Set<String> {
@@ -144,12 +335,13 @@ class Agent(private val s: Prefs, private val log: (String) -> Unit) {
         for ((p, issues) in byPath) {
             log("Nemotron korrigiert $p")
             val existing = files.find { it.path == p }
-            val user = "Projektplan:\n$plan\nAlle Dateien: ${files.joinToString { it.path }}\n\n" +
+            val user = "Stack: ${plan.optString("stack")}\nKurzfassung: ${plan.optString("kurzfassung").take(1500)}\n" +
+                "Alle Dateien: ${files.joinToString { it.path }.take(6000)}\n\n" +
                 "Aktuelle Datei $p:\n${existing?.content ?: "(Datei existiert noch nicht)"}\n\n" +
                 "Behebe diese Probleme und gib die komplette korrigierte Datei aus:\n${issues.joinToString("\n")}"
-            val fixed = stripFence(nv.chat(coder, user))
-            if (existing != null) existing.content = fixed else files += PFile(p, fixed)
-            changed += p
+            val fixed = stripFence(nvChat(coder, user))
+            if (existing != null) existing.content = fixed else files.add(PFile(p, fixed))
+            changed.add(p)
         }
         return changed
     }

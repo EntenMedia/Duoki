@@ -1,15 +1,20 @@
 package de.entenmedia.duoapp
 
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -19,22 +24,28 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
+    private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         setContent {
             DuoTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App(vm) }
@@ -86,6 +97,7 @@ fun App(vm: MainViewModel) {
         }
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
+            StatusBar(vm)
             if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Box(Modifier.weight(1f)) {
                 when (tab) {
@@ -161,8 +173,13 @@ fun ProjectDetail(vm: MainViewModel, name: String) {
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = vm::buildWithAi, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
-                    Text("1. Mit KI bauen")
+                Button(onClick = { vm.buildWithAi(true) }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("1. Mit KI bauen (neu)")
+                }
+                if (vm.resumeInfo.isNotBlank()) {
+                    OutlinedButton(onClick = { vm.buildWithAi(false) }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                        Text("1b. ${vm.resumeInfo}")
+                    }
                 }
                 OutlinedButton(onClick = vm::pushToGithub, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
                     Text("2. Auf GitHub hochladen")
@@ -259,6 +276,7 @@ fun SettingsScreen(vm: MainViewModel) {
     var gm1 by remember { mutableStateOf(s.geminiKey1) }
     var gm2 by remember { mutableStateOf(s.geminiKey2) }
     var gmModel by remember { mutableStateOf(s.geminiModel) }
+    var gmRpm by remember { mutableStateOf(s.gmRpm.toString()) }
     var client by remember { mutableStateOf(s.ghClientId) }
     var token by remember { mutableStateOf(s.ghToken) }
     var isPublic by remember { mutableStateOf(s.repoPublic) }
@@ -267,10 +285,12 @@ fun SettingsScreen(vm: MainViewModel) {
         s.nvidiaKey = nvKey; s.nvidiaModel = nvModel
         s.rpm = rpm.toIntOrNull() ?: 38
         s.geminiKey1 = gm1; s.geminiKey2 = gm2; s.geminiModel = gmModel
+        s.gmRpm = gmRpm.toIntOrNull() ?: 6
         s.ghClientId = client
         if (token.isNotBlank()) s.ghToken = token
         s.repoPublic = isPublic
         vm.refreshSettings()
+        vm.checkNow()
         vm.addLog("Einstellungen gespeichert.")
         vm.note("Einstellungen gespeichert.")
     }
@@ -290,6 +310,7 @@ fun SettingsScreen(vm: MainViewModel) {
         Field("AI-Studio-Schlüssel 1", gm1, { gm1 = it }, secret = true)
         Field("AI-Studio-Schlüssel 2 (optional, wechselt automatisch)", gm2, { gm2 = it }, secret = true)
         Field("Gemini-Modell", gmModel, { gmModel = it })
+        Field("Gemini: Anfragen pro Minute (empfohlen 6, höchstens 15)", gmRpm, { gmRpm = it.filter(Char::isDigit) }, number = true)
 
         Text("GitHub", style = MaterialTheme.typography.titleMedium)
         Field("Client-ID der GitHub-OAuth-App (Device Flow)", client, { client = it })
@@ -304,6 +325,60 @@ fun SettingsScreen(vm: MainViewModel) {
         if (vm.status.isNotBlank()) Text(vm.status, color = MaterialTheme.colorScheme.primary)
         OutlinedButton(onClick = { save(); vm.githubLogin() }, enabled = !vm.busy) { Text("Mit GitHub anmelden") }
 
+        Text("Hintergrund", style = MaterialTheme.typography.titleMedium)
+        val ctx = LocalContext.current
+        OutlinedButton(onClick = {
+            ctx.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }) { Text("Akku-Optimierung für DuoApp ausschalten") }
+
         Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Speichern") }
+    }
+}
+
+
+@Composable
+fun Dot(st: Status) {
+    val c = when (st.level) {
+        1 -> Color(0xFF22C55E)
+        2 -> Color(0xFFF59E0B)
+        3 -> Color(0xFFEF4444)
+        else -> Color(0xFF9CA3AF)
+    }
+    Box(Modifier.size(9.dp).background(c, CircleShape))
+}
+
+@Composable
+fun StatusBar(vm: MainViewModel) {
+    var used by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            used = Limits.nv.used()
+            delay(1000)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Dot(Health.gemini)
+                Text("Gemini: ${Health.gemini.text}", fontSize = 12.sp)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Dot(Health.nvidia)
+                Text("NVIDIA: ${Health.nvidia.text} · $used von ${vm.settings.rpm} pro Min.", fontSize = 12.sp)
+            }
+            val last = vm.log.lastOrNull()
+            if (vm.busy && last != null) {
+                Text(
+                    last, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (vm.busy) {
+            OutlinedButton(onClick = vm::togglePause) { Text(if (vm.paused) "▶ Fortsetzen" else "⏸ Pause") }
+        }
     }
 }

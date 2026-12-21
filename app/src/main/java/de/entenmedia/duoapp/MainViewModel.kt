@@ -8,11 +8,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -27,6 +29,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     var busy by mutableStateOf(false)
         private set
+    var paused by mutableStateOf(false)
+        private set
     var projects by mutableStateOf(store.list())
         private set
     var current by mutableStateOf<String?>(null)
@@ -34,6 +38,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var files by mutableStateOf<List<PFile>>(emptyList())
         private set
     var info by mutableStateOf("")
+        private set
+    var resumeInfo by mutableStateOf("")
         private set
     var prompt by mutableStateOf("")
         private set
@@ -46,7 +52,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf("")
         private set
 
-    fun note(t: String) { status = t }
+    init {
+        // Verfügbarkeit von Gemini und NVIDIA regelmäßig prüfen (nur wenn gerade nichts gebaut wird)
+        viewModelScope.launch {
+            while (true) {
+                if (!busy) {
+                    try { pingGemini(settings) } catch (e: Exception) { Health.gemini = Status(3, "offline") }
+                    try { pingNvidia(settings) } catch (e: Exception) { Health.nvidia = Status(3, "offline") }
+                }
+                delay(45_000)
+            }
+        }
+    }
+
+    fun checkNow() {
+        viewModelScope.launch {
+            try { pingGemini(settings) } catch (e: Exception) { Health.gemini = Status(3, "offline") }
+            try { pingNvidia(settings) } catch (e: Exception) { Health.nvidia = Status(3, "offline") }
+        }
+    }
 
     fun addLog(t: String) {
         log.add(t)
@@ -55,14 +79,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearLog() = log.clear()
 
+    fun note(t: String) {
+        status = t
+    }
+
+    fun togglePause() {
+        paused = !paused
+        addLog(if (paused) "⏸ Pausiert – hält nach der laufenden Anfrage an." else "▶ Fortgesetzt.")
+    }
+
+    private suspend fun gate() {
+        while (paused) delay(500)
+    }
+
+    private fun startWorkService() {
+        try {
+            val c = getApplication<Application>()
+            ContextCompat.startForegroundService(c, Intent(c, WorkService::class.java))
+        } catch (e: Exception) {
+            addLog("Hinweis: Hintergrunddienst konnte nicht gestartet werden (${e.message}).")
+        }
+    }
+
+    private fun stopWorkService() {
+        try {
+            val c = getApplication<Application>()
+            c.stopService(Intent(c, WorkService::class.java))
+        } catch (e: Exception) {
+        }
+    }
+
     private fun run(title: String, block: suspend () -> Unit) {
         if (busy) {
             addLog("Es läuft bereits ein Vorgang – bitte warten.")
             return
         }
         busy = true
+        paused = false
         addLog("▶ $title")
         status = "⏳ $title …"
+        startWorkService()
         viewModelScope.launch {
             try {
                 block()
@@ -75,14 +131,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 status = "✖ ${e.message ?: e.toString()}"
             } finally {
                 busy = false
+                paused = false
+                stopWorkService()
             }
         }
     }
 
     private fun refreshInfo(m: JSONObject) {
-        val stack = m.optJSONObject("plan")?.optString("stack").orEmpty().ifBlank { "noch nicht gewählt" }
+        val plan = m.optJSONObject("plan")
+        val stack = plan?.optString("stack").orEmpty().ifBlank { "noch nicht gewählt" }
         val repo = m.optString("repo").ifBlank { "noch keins" }
         info = "Stack: $stack · Repository: $repo"
+        val total = plan?.optJSONArray("module")?.length() ?: 0
+        val fertig = plan?.optJSONArray("fertig")?.length() ?: 0
+        resumeInfo = if (total > 0 && fertig < total) "Fortsetzen ($fertig von $total Modulen fertig)" else ""
     }
 
     private suspend fun reloadFiles(name: String) {
@@ -149,45 +211,69 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- KI ----------
 
-    fun buildWithAi() {
-        val name = current ?: return
-        run("KI baut „$name“") {
-            val m = store.meta(name)
-            val result = Agent(settings, { t -> addLog(t) }).generate(m.optString("prompt"))
-            m.put("plan", result.plan)
-            withContext(Dispatchers.IO) {
-                store.writeAll(name, result.files, replace = true)
-                store.saveMeta(name, m)
+    private fun hooks(name: String) = AgentHooks(
+        log = { t -> addLog(t) },
+        gate = { gate() },
+        save = { fs, plan ->
+            val m = withContext(Dispatchers.IO) {
+                store.writeAll(name, fs, replace = false)
+                val meta = store.meta(name)
+                meta.put("plan", plan)
+                store.saveMeta(name, meta)
+                meta
             }
-            reloadFiles(name)
             refreshInfo(m)
-            addLog("${result.files.size} Dateien erstellt. Nächster Schritt: „APK auf GitHub bauen“.")
+            reloadFiles(name)
+        }
+    )
+
+    /** fresh = true: komplett neu; false: dort weitermachen, wo es unterbrochen wurde. */
+    fun buildWithAi(fresh: Boolean) {
+        val name = current ?: return
+        run(if (fresh) "KI baut „$name“" else "KI setzt „$name“ fort") {
+            val m = store.meta(name)
+            var saved: JSONObject? = null
+            var existing: List<PFile> = emptyList()
+            if (fresh) {
+                withContext(Dispatchers.IO) {
+                    store.writeAll(name, emptyList(), replace = true)
+                    m.remove("plan")
+                    store.saveMeta(name, m)
+                }
+                reloadFiles(name)
+            } else {
+                saved = m.optJSONObject("plan")
+                existing = withContext(Dispatchers.IO) { store.readAll(name) }
+            }
+            val result = Agent(settings, hooks(name)).generate(m.optString("prompt"), saved, existing)
+            reloadFiles(name)
+            addLog("${result.files.size} Dateien. Nächster Schritt: „APK auf GitHub bauen“.")
         }
     }
 
     // ---------- GitHub ----------
 
     fun githubLogin() = run("GitHub-Anmeldung") {
-    val gh = GitHub(settings)
-    if (settings.ghToken.isBlank()) {
-        if (settings.ghClientId.isBlank()) {
-            throw IOException("Weder Token noch Client-ID gespeichert. Token einfügen und auf Speichern tippen.")
+        val gh = GitHub(settings)
+        if (settings.ghToken.isBlank()) {
+            if (settings.ghClientId.isBlank()) {
+                throw IOException("Weder Token noch Client-ID gespeichert. Token einfügen und auf Speichern tippen.")
+            }
+            val dc = gh.startDevice()
+            deviceInfo = "Code ${dc.userCode} auf ${dc.uri} eingeben"
+            status = deviceInfo
+            addLog(deviceInfo)
+            getApplication<Application>().startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(dc.uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            settings.ghToken = gh.pollDevice(dc)
+            deviceInfo = ""
         }
-        val dc = gh.startDevice()
-        deviceInfo = "Code ${dc.userCode} auf ${dc.uri} eingeben"
-        status = deviceInfo
-        addLog(deviceInfo)
-        getApplication<Application>().startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(dc.uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-        settings.ghToken = gh.pollDevice(dc)
-        deviceInfo = ""
+        settings.ghUser = gh.me()
+        refreshSettings()
+        addLog("Angemeldet als ${settings.ghUser}")
+        status = "✔ Angemeldet als ${settings.ghUser}"
     }
-    settings.ghUser = gh.me()
-    refreshSettings()
-    addLog("Angemeldet als ${settings.ghUser}")
-    status = "✔ Angemeldet als ${settings.ghUser}"
-}
 
     private suspend fun pushNow(name: String): String? {
         if (settings.ghToken.isBlank()) throw IOException("Bitte zuerst in den Einstellungen bei GitHub anmelden.")
@@ -201,7 +287,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             addLog("Repository: https://github.com/$repo")
         }
         val localFiles = withContext(Dispatchers.IO) { store.readAll(name) }
-        val res = gh.push(repo, localFiles, m.optJSONObject("pushed") ?: JSONObject(), { t -> addLog(t) })
+        val res = gh.push(repo, localFiles, m.optJSONObject("pushed") ?: JSONObject()) { t -> addLog(t) }
         if (res.sha != null) {
             m.put("pushed", res.pushed)
             m.put("lastSha", res.sha)
@@ -224,12 +310,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             var round = 0
             while (true) {
                 round++
+                gate()
                 val sha = pushNow(name) ?: store.meta(name).optString("lastSha")
                 if (sha.isBlank()) throw IOException("Noch kein Commit vorhanden – erst „Mit KI bauen“.")
                 val repo = store.meta(name).getString("repo")
                 val gh = GitHub(settings)
                 addLog("Warte auf den GitHub-Build (Runde $round) …")
-                val result = gh.waitForRun(repo, sha, { t -> addLog(t) })
+                val result = gh.waitForRun(repo, sha) { t -> addLog(t) }
                 if (result.optString("conclusion") == "success") {
                     val apk = gh.downloadApk(repo, result.getLong("id"), apkFile(name))
                     addLog("APK heruntergeladen (${apk.length() / 1024} KB).")
@@ -241,7 +328,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val buildLog = gh.failedLog(repo, result.getLong("id"))
                 addLog("Gemini analysiert den Fehler, Nemotron korrigiert …")
                 val plan = store.meta(name).optJSONObject("plan") ?: JSONObject()
-                val fixed = Agent(settings, { t -> addLog(t) }).fixFromBuildLog(
+                val fixed = Agent(settings, hooks(name)).fixFromBuildLog(
                     withContext(Dispatchers.IO) { store.readAll(name) }, buildLog, plan
                 )
                 withContext(Dispatchers.IO) { store.writeAll(name, fixed, replace = false) }

@@ -18,6 +18,9 @@ class Prefs(ctx: Context) {
     var rpm: Int
         get() = p.getInt("rpm", 38).coerceIn(1, 38)
         set(v) = p.edit().putInt("rpm", v.coerceIn(1, 38)).apply()
+    var gmRpm: Int
+        get() = p.getInt("gmRpm", 6).coerceIn(1, 15)
+        set(v) = p.edit().putInt("gmRpm", v.coerceIn(1, 15)).apply()
     var geminiKey1: String
         get() = get("gm1")
         set(v) = put("gm1", v)
