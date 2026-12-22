@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,6 +93,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         addLog(if (paused) "⏸ Pausiert – hält nach der laufenden Anfrage an." else "▶ Fortgesetzt.")
     }
 
+    private var job: Job? = null
+
+    /** Bricht den laufenden Vorgang sofort ab. Fertige Dateien und der Stand bleiben gesichert. */
+    fun stop() {
+        if (!busy) return
+        addLog("⏹ Stopp angefordert …")
+        paused = false
+        job?.cancel()
+    }
+
     private suspend fun gate() {
         while (paused) delay(500)
     }
@@ -124,7 +135,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         status = "⏳ $title …"
         Progress.begin(title)
         startWorkService()
-        viewModelScope.launch {
+        job = viewModelScope.launch {
             try {
                 block()
                 Progress.phase = "Fertig"
@@ -132,6 +143,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 addLog("✔ Fertig: $title")
                 if (status.startsWith("⏳")) status = "✔ $title"
             } catch (e: CancellationException) {
+                addLog("⏹ Gestoppt: $title – der Stand ist gesichert. Zum Weitermachen im Projekt „Fortsetzen“ bzw. den Schritt erneut starten.")
+                status = "⏹ Gestoppt"
+                Progress.phase = "Gestoppt"
+                Progress.detail = "Der Stand ist gesichert."
                 throw e
             } catch (e: Exception) {
                 addLog("✖ Fehler: ${e.message ?: e.toString()}")
@@ -143,6 +158,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 busy = false
                 paused = false
                 stopWorkService()
+                current?.let { n ->
+                    refreshInfo(store.meta(n))
+                    files = store.readAll(n)
+                }
             }
         }
     }
@@ -155,7 +174,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         problems = m.optJSONArray("probleme")?.length() ?: 0
         val total = plan?.optJSONArray("module")?.length() ?: 0
         val fertig = plan?.optJSONArray("fertig")?.length() ?: 0
-        resumeInfo = if (total > 0 && fertig < total) "Fortsetzen ($fertig von $total Modulen fertig)" else ""
+        val komplett = plan?.optBoolean("komplett", false) ?: false
+        val altBuild = plan != null && !plan.has("komplett") && fertig >= total
+        resumeInfo = if (total > 0 && !komplett && !altBuild) {
+            val cur = plan?.optJSONObject("aktuell")
+            val wo = if (cur != null) {
+                ", Datei ${cur.optInt("geschrieben") + 1} von ${cur.optJSONArray("dateien")?.length() ?: 0} in „${cur.optString("modul")}“"
+            } else {
+                ""
+            }
+            "Fortsetzen: Modul ${minOf(fertig + 1, total)} von $total$wo ($fertig Module fertig)"
+        } else {
+            ""
+        }
     }
 
     private suspend fun reloadFiles(name: String) {

@@ -493,7 +493,10 @@ fun StatusBar(vm: MainViewModel) {
             }
         }
         if (vm.busy) {
-            OutlinedButton(onClick = vm::togglePause) { Text(if (vm.paused) "▶ Fortsetzen" else "⏸ Pause") }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = vm::togglePause) { Text(if (vm.paused) "▶ Weiter" else "⏸ Pause") }
+                OutlinedButton(onClick = vm::stop) { Text("⏹ Stopp") }
+            }
         }
     }
 }

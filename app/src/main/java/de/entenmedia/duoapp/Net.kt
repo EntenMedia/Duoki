@@ -1,16 +1,22 @@
 package de.entenmedia.duoapp
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 object Http {
     val client: OkHttpClient = OkHttpClient.Builder()
@@ -23,6 +29,25 @@ object Http {
     /** Blockierender Aufruf – nur aus Dispatchers.IO verwenden. */
     fun call(req: Request): Pair<Int, String> =
         client.newCall(req).execute().use { it.code to (it.body?.string() ?: "") }
+}
+
+/** Netzwerkaufruf, der beim Stopp (Abbruch der Coroutine) sofort abgebrochen wird. */
+suspend fun Call.awaitResult(): Pair<Int, String> = suspendCancellableCoroutine { cont ->
+    cont.invokeOnCancellation { this@awaitResult.cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (cont.isActive) cont.resumeWithException(e)
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            try {
+                val r = response.use { it.code to (it.body?.string() ?: "") }
+                if (cont.isActive) cont.resume(r)
+            } catch (e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+        }
+    })
 }
 
 /** Gleitendes Zeitfenster: nie mehr als [max] Anfragen in beliebigen 60 Sekunden. */
@@ -91,7 +116,7 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                     .post(body.toString().toRequestBody(Http.JSON))
                     .build()
                 val result = try {
-                    Http.call(req)
+                    Http.client.newCall(req).awaitResult()
                 } catch (e: IOException) {
                     lastErr = e.message ?: "Netzwerkfehler"
                     Health.nvidia = Status(3, "Netzwerk/Zeitüberschreitung – wiederholt")
@@ -155,7 +180,7 @@ class Gemini(private val s: Prefs) {
                     .post(body.toString().toRequestBody(Http.JSON))
                     .build()
                 val result = try {
-                    client.newCall(req).execute().use { it.code to (it.body?.string() ?: "") }
+                    client.newCall(req).awaitResult()
                 } catch (e: IOException) {
                     lastErr = e.message ?: "Netzwerkfehler"
                     Health.gemini = Status(2, "Zeitüberschreitung – wiederholt")

@@ -101,6 +101,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 files.add(f)
             }
             done.put(name)
+            plan.remove("aktuell")
             Progress.modulesDone = done.length()
             Progress.filesTotal = 0
             Progress.filesDone = 0
@@ -124,6 +125,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             files.add(wf)
             h.save(listOf(wf), plan)
         }
+        plan.put("komplett", true)
+        h.save(emptyList(), plan)
         return GenResult(files, plan)
     }
 
@@ -212,6 +215,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         if ((plan.optJSONArray("module")?.length() ?: 0) == 0) throw IOException("Der Plan enthält keine Module")
         plan.put("kurzfassung", brief)
         plan.put("fertig", JSONArray())
+        plan.put("komplett", false)
         log("Gewählt: ${plan.optString("stack")} – ${plan.optString("grund")}")
         return plan
     }
@@ -225,15 +229,25 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
 
     private suspend fun buildModule(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<PFile> {
         val name = m.optString("name")
-        val list = listFiles(prompt, plan, m, all)
+        val list = stepList(prompt, plan, m, all)
         val mine = mutableListOf<PFile>()
         Progress.filesTotal = list.size
         Progress.filesDone = 0
         for ((i, pz) in list.withIndex()) {
             val path = pz.first
+            val have = all.firstOrNull { it.path == path }
+            if (have != null) {
+                // beim Fortsetzen: Datei ist schon gesichert
+                mine.add(have)
+                Progress.filesDone = i + 1
+                continue
+            }
             log("Nemotron schreibt ${i + 1}/${list.size}: $path")
             Progress.detail = "Datei ${i + 1} von ${list.size}: $path"
-            mine.add(PFile(path, writeFile(prompt, plan, m, all + mine, path, pz.second)))
+            val f = PFile(path, writeFile(prompt, plan, m, all + mine, path, pz.second))
+            mine.add(f)
+            plan.optJSONObject("aktuell")?.put("geschrieben", i + 1)
+            h.save(listOf(f), plan)
             Progress.filesDone = i + 1
         }
         var toCheck: List<PFile> = mine
@@ -255,6 +269,30 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             toCheck = mine.filter { it.path in changed }
         }
         return mine
+    }
+
+    /** Dateiliste des Moduls: beim Fortsetzen die gesicherte, sonst neu von Nemotron geplant und sofort gesichert. */
+    private suspend fun stepList(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Pair<String, String>> {
+        val name = m.optString("name")
+        val cur = plan.optJSONObject("aktuell")
+        if (cur != null && cur.optString("modul") == name) {
+            val arr = cur.optJSONArray("dateien")
+            if (arr != null && arr.length() > 0) {
+                val out = mutableListOf<Pair<String, String>>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    out.add(Pair(o.optString("pfad"), o.optString("zweck")))
+                }
+                log("Die gesicherte Dateiliste des Moduls wird fortgesetzt.")
+                return out
+            }
+        }
+        val list = listFiles(prompt, plan, m, all)
+        val arr = JSONArray()
+        for (p in list) arr.put(JSONObject().put("pfad", p.first).put("zweck", p.second))
+        plan.put("aktuell", JSONObject().put("modul", name).put("dateien", arr).put("geschrieben", 0))
+        h.save(emptyList(), plan)
+        return list
     }
 
     private suspend fun listFiles(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Pair<String, String>> {
