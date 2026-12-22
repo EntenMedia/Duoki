@@ -359,6 +359,7 @@ fun SettingsScreen(vm: MainViewModel) {
     var nvAuto by remember { mutableStateOf(s.nvAuto) }
     var modelMenu by remember { mutableStateOf(false) }
     var rpm by remember { mutableStateOf(s.rpm.toString()) }
+    var nvPar by remember { mutableStateOf(s.nvParallel.toString()) }
     var gm1 by remember { mutableStateOf(s.geminiKey1) }
     var gm2 by remember { mutableStateOf(s.geminiKey2) }
     var gmModel by remember { mutableStateOf(s.geminiModel) }
@@ -371,6 +372,7 @@ fun SettingsScreen(vm: MainViewModel) {
         s.nvidiaKey = nvKey; s.nvidiaModel = nvModel
         s.rpm = rpm.toIntOrNull() ?: 38
         s.nvAuto = nvAuto
+        s.nvParallel = nvPar.toIntOrNull() ?: 2
         Catalog.sticky = null
         s.geminiKey1 = gm1; s.geminiKey2 = gm2; s.geminiModel = gmModel
         s.gmRpm = gmRpm.toIntOrNull() ?: 6
@@ -417,6 +419,7 @@ fun SettingsScreen(vm: MainViewModel) {
             Text("Bei Ausfall automatisch zum nächsten Modell wechseln")
         }
         Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
+        Field("Gleichzeitige Nemotron-Aufgaben (1 bis 4, Standard 2)", nvPar, { nvPar = it.filter(Char::isDigit) }, number = true)
 
         Text("Google Gemini (überwacht)", style = MaterialTheme.typography.titleMedium)
         Field("AI-Studio-Schlüssel 1", gm1, { gm1 = it }, secret = true)

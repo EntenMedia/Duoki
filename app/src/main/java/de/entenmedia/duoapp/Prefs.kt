@@ -20,6 +20,9 @@ class Prefs(ctx: Context) {
     var rpm: Int
         get() = p.getInt("rpm", 38).coerceIn(1, 38)
         set(v) = p.edit().putInt("rpm", v.coerceIn(1, 38)).apply()
+    var nvParallel: Int
+        get() = p.getInt("nvParallel", 2).coerceIn(1, 4)
+        set(v) = p.edit().putInt("nvParallel", v.coerceIn(1, 4)).apply()
     var nvAuto: Boolean
         get() = p.getBoolean("nvAuto", true)
         set(v) = p.edit().putBoolean("nvAuto", v).apply()

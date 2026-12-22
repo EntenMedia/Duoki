@@ -1,5 +1,11 @@
 package de.entenmedia.duoapp
 
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -60,6 +66,13 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
 
     private fun log(t: String) = h.log(t)
 
+    private val saveLock = Mutex()
+
+    /** Speichern immer nacheinander, auch wenn mehrere Dateien gleichzeitig fertig werden. */
+    private suspend fun save(fs: List<PFile>, plan: JSONObject) {
+        saveLock.withLock { h.save(fs, plan) }
+    }
+
     private suspend fun nvChat(system: String, user: String): String {
         h.gate()
         return nv.chat(system, user)
@@ -80,7 +93,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             log("Fortsetzen mit dem gesicherten Plan.")
         } else {
             plan = makePlan(prompt)
-            h.save(emptyList(), plan)
+            save(emptyList(), plan)
         }
         val done = plan.optJSONArray("fertig") ?: JSONArray().also { plan.put("fertig", it) }
         val modules = plan.getJSONArray("module")
@@ -105,14 +118,14 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             Progress.modulesDone = done.length()
             Progress.filesTotal = 0
             Progress.filesDone = 0
-            h.save(mine, plan)
+            save(mine, plan)
         }
         Progress.phase = "Abschlussprüfung"
         Progress.detail = "Gemini prüft, ob alle Module zusammenpassen"
 
         log("Gemini prüft zum Schluss, ob die Module zusammenpassen …")
         val changed = finalCheck(plan, files)
-        if (changed.isNotEmpty()) h.save(changed, plan)
+        if (changed.isNotEmpty()) save(changed, plan)
 
         if (files.none { it.path.startsWith(".github/workflows/") }) {
             val st = plan.optString("stack")
@@ -123,10 +136,10 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             }
             val wf = PFile(".github/workflows/build.yml", yml)
             files.add(wf)
-            h.save(listOf(wf), plan)
+            save(listOf(wf), plan)
         }
         plan.put("komplett", true)
-        h.save(emptyList(), plan)
+        save(emptyList(), plan)
         return GenResult(files, plan)
     }
 
@@ -233,23 +246,49 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         val mine = mutableListOf<PFile>()
         Progress.filesTotal = list.size
         Progress.filesDone = 0
-        for ((i, pz) in list.withIndex()) {
-            val path = pz.first
-            val have = all.firstOrNull { it.path == path }
-            if (have != null) {
-                // beim Fortsetzen: Datei ist schon gesichert
-                mine.add(have)
-                Progress.filesDone = i + 1
-                continue
+        val parallel = s.nvParallel.coerceIn(1, 4)
+        if (parallel > 1) log("Nemotron schreibt bis zu $parallel Dateien gleichzeitig.")
+        val siblings = list.joinToString("\n") { "- ${it.first}: ${it.second}" }
+        val results = arrayOfNulls<PFile>(list.size)
+        val sem = Semaphore(parallel)
+        val lock = Mutex()
+        var doneCount = 0
+        var started = 0
+        coroutineScope {
+            for ((i, pz) in list.withIndex()) {
+                val path = pz.first
+                val have = all.firstOrNull { it.path == path }
+                if (have != null) {
+                    // beim Fortsetzen: Datei ist schon gesichert
+                    lock.withLock {
+                        results[i] = have
+                        doneCount++
+                        started++
+                        Progress.filesDone = doneCount
+                    }
+                    continue
+                }
+                launch {
+                    sem.withPermit {
+                        val ctxFiles = lock.withLock {
+                            started++
+                            log("Nemotron schreibt ${started}/${list.size}: $path")
+                            Progress.detail = "Datei $started von ${list.size}: $path"
+                            all + results.filterNotNull()
+                        }
+                        val f = PFile(path, writeFile(prompt, plan, m, ctxFiles, path, pz.second, siblings))
+                        lock.withLock {
+                            results[i] = f
+                            doneCount++
+                            plan.optJSONObject("aktuell")?.put("geschrieben", doneCount)
+                            Progress.filesDone = doneCount
+                        }
+                        save(listOf(f), plan)
+                    }
+                }
             }
-            log("Nemotron schreibt ${i + 1}/${list.size}: $path")
-            Progress.detail = "Datei ${i + 1} von ${list.size}: $path"
-            val f = PFile(path, writeFile(prompt, plan, m, all + mine, path, pz.second))
-            mine.add(f)
-            plan.optJSONObject("aktuell")?.put("geschrieben", i + 1)
-            h.save(listOf(f), plan)
-            Progress.filesDone = i + 1
         }
+        mine.addAll(results.filterNotNull())
         var toCheck: List<PFile> = mine
         for (round in 1..2) {
             log("Gemini prüft Modul „$name“ (Runde $round) …")
@@ -291,7 +330,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         val arr = JSONArray()
         for (p in list) arr.put(JSONObject().put("pfad", p.first).put("zweck", p.second))
         plan.put("aktuell", JSONObject().put("modul", name).put("dateien", arr).put("geschrieben", 0))
-        h.save(emptyList(), plan)
+        save(emptyList(), plan)
         return list
     }
 
@@ -329,7 +368,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     }
 
     private suspend fun writeFile(
-        prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, path: String, purpose: String
+        prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, path: String, purpose: String,
+        siblings: String
     ): String {
         val ctx = buildString {
             var total = 0
@@ -344,6 +384,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         }
         val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\nStack: ${plan.optString("stack")}\n" +
             "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n\n" +
+            "Alle geplanten Dateien dieses Moduls (einige werden gleichzeitig geschrieben; verwende exakt diese Namen " +
+            "und Pfade für Verweise):\n$siblings\n\n" +
             "Bereits geschriebene Dateien:\n$ctx\n" +
             "Schreibe jetzt vollständig die Datei: $path\nZweck: $purpose"
         return stripFence(nvChat(coder, user))
