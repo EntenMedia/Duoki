@@ -10,6 +10,7 @@ data class Status(val level: Int, val text: String)
 object Health {
     var gemini by mutableStateOf(Status(0, "prüfe …"))
     var nvidia by mutableStateOf(Status(0, "prüfe …"))
+    var openrouter by mutableStateOf(Status(0, "prüfe …"))
 }
 
 fun statusForCode(code: Int): Status = when {

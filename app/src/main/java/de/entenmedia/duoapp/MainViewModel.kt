@@ -64,6 +64,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (!busy) {
                     try { pingGemini(settings) } catch (e: Exception) { Health.gemini = Status(3, "offline") }
                     try { pingNvidia(settings) } catch (e: Exception) { Health.nvidia = Status(3, "offline") }
+                    try { pingOpenRouter(settings) } catch (e: Exception) { Health.openrouter = Status(3, "offline") }
                 }
                 delay(45_000)
             }
@@ -74,6 +75,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try { pingGemini(settings) } catch (e: Exception) { Health.gemini = Status(3, "offline") }
             try { pingNvidia(settings) } catch (e: Exception) { Health.nvidia = Status(3, "offline") }
+            try { pingOpenRouter(settings) } catch (e: Exception) { Health.openrouter = Status(3, "offline") }
         }
     }
 

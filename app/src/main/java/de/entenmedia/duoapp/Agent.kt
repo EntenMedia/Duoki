@@ -47,6 +47,8 @@ class AgentHooks(
 class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val nv = Nemotron(s) { t -> h.log(t) }
     private val gm = Gemini(s)
+    private val orouter = OpenRouter(s)
+    private var warnedNoKey = false
 
     init {
         Limits.nv.max = s.rpm.coerceIn(1, 38)
@@ -81,6 +83,41 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private suspend fun gmAsk(user: String): String {
         h.gate()
         return gm.ask(supervisor, user, json = true)
+    }
+
+    /**
+     * Anfrage an die Chef-KI (Standard: INTELLECT-4 über OpenRouter). Fällt sie aus oder liefert kein gültiges
+     * JSON, übernimmt Gemini diese eine Aufgabe.
+     */
+    private suspend fun chefJson(user: String): JSONObject {
+        h.gate()
+        when (s.chefMode) {
+            "gemini" -> return extractJson(gmAsk(user))
+            "nvidia" -> {
+                try {
+                    return extractJson(nvChat(supervisor, user))
+                } catch (e: JSONException) {
+                    log("Der NVIDIA-Chef lieferte kein gültiges JSON – Gemini übernimmt diese Aufgabe.")
+                }
+            }
+            else -> {
+                if (s.orKey.isBlank()) {
+                    if (!warnedNoKey) {
+                        warnedNoKey = true
+                        log("Kein OpenRouter-Schlüssel eingetragen – Gemini ist Chef.")
+                    }
+                } else {
+                    try {
+                        return extractJson(orouter.ask(supervisor, user))
+                    } catch (e: JSONException) {
+                        log("INTELLECT-4 lieferte kein gültiges JSON – Gemini übernimmt diese Aufgabe.")
+                    } catch (e: IOException) {
+                        log("INTELLECT-4 nicht erreichbar (${e.message?.take(90)}) – Gemini übernimmt diese Aufgabe.")
+                    }
+                }
+            }
+        }
+        return extractJson(gmAsk(user))
     }
 
     // ---------- Hauptablauf ----------
@@ -123,8 +160,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         Progress.phase = "Abschlussprüfung"
         Progress.detail = "Gemini prüft, ob alle Module zusammenpassen"
 
-        log("Gemini prüft zum Schluss, ob die Module zusammenpassen …")
-        val changed = finalCheck(plan, files)
+        val changed = endControl(plan, files)
         if (changed.isNotEmpty()) save(changed, plan)
 
         if (files.none { it.path.startsWith(".github/workflows/") }) {
@@ -153,7 +189,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "Finde die konkreten Ursachen (fehlende Importe, falsche Versionen, fehlende Dateien/Ressourcen, Syntaxfehler) " +
             "und nenne für jede Datei das Problem und die Lösung. " +
             "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]}"
-        val probs = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
+        val probs = chefJson(q).optJSONArray("probleme") ?: JSONArray()
         if (probs.length() == 0) throw IOException("Gemini fand im Build-Log keine behebbare Ursache")
         val changed = applyProblems(work, probs, plan)
         return work.filter { it.path in changed }
@@ -188,7 +224,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         val q = "Änderungswunsch des Nutzers: $instruction\n\nDateien des Projekts (gekürzt):\n$overview\n\n" +
             "Bestimme, welche Dateien geändert oder neu angelegt werden müssen, und beschreibe pro Datei genau, was zu tun ist. " +
             "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"was geändert werden soll\",\"loesung\":\"wie\"}]}"
-        val probs = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
+        val probs = chefJson(q).optJSONArray("probleme") ?: JSONArray()
         if (probs.length() == 0) throw IOException("Gemini fand keine Datei, die dafür geändert werden müsste")
         Progress.detail = "Nemotron schreibt ${probs.length()} Datei(en) um"
         val changed = applyProblems(work, probs, existingPlan)
@@ -210,8 +246,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private suspend fun makePlan(prompt: String): JSONObject {
         val brief = if (prompt.length > 1500) compress(prompt) else prompt
         log("Gemini erhält nur die Kurzfassung (${brief.length} Zeichen) und wählt Sprache/Framework …")
-        val plan = extractJson(
-            gmAsk(
+        val plan = chefJson(
+            (
                 "Kurzfassung der gewünschten App:\n$brief\n\n" +
                     "Baue eine ECHTE Android-App (APK) für Handy, Tablet und Android TV. Nimm STANDARDMÄSSIG Web-Technik " +
                     "(HTML, CSS, JavaScript) verpackt mit Capacitor 6, weil der Nutzer das Ergebnis dann sofort in einer " +
@@ -394,7 +430,9 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     // ---------- Prüfung in kleinen Häppchen ----------
 
     private fun dump(files: List<PFile>): String =
-        files.joinToString("\n") { "=== ${it.path} ===\n${it.content.take(12000)}" }.take(60_000)
+        files.joinToString("\n") {
+            "=== ${it.path} ===\n" + (if (it.content.length > 12000) it.content.take(12000) + "\n[... Anzeige gekürzt, die Datei ist vollständig ...]" else it.content)
+        }.take(60_000)
 
     private fun chunks(files: List<PFile>, limit: Int): List<List<PFile>> {
         val out = mutableListOf<List<PFile>>()
@@ -414,21 +452,44 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return out
     }
 
-    private suspend fun review(plan: JSONObject, m: JSONObject, check: List<PFile>, all: List<PFile>): JSONArray {
+    private suspend fun review(
+        plan: JSONObject, m: JSONObject, check: List<PFile>, all: List<PFile>, byGemini: Boolean = false
+    ): JSONArray {
         val head = "Stack: ${plan.optString("stack")}\n" +
             "Gesamtziel (Kurzfassung): ${plan.optString("kurzfassung").take(1500)}\n" +
             "Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
             "Alle Dateien im Projekt:\n${all.joinToString("\n") { "- ${it.path}" }.take(8000)}\n\n"
         val out = JSONArray()
-        for (chunk in chunks(check, 50_000)) {
+        val parts = chunks(check, 50_000)
+        for ((ci, chunk) in parts.withIndex()) {
+            if (byGemini) Progress.detail = "Gemini prüft Teil ${ci + 1} von ${parts.size}"
             val q = head + "Zu prüfende Dateien:\n${dump(chunk)}\n\n" +
                 "Prüfe streng: Fehlt eine Funktion des Moduls? Gibt es Compile-Fehler, fehlende Importe, Dateien oder " +
-                "Ressourcen, falsche Manifest-Einträge, Platzhalter/TODOs oder abgeschnittene Dateien? " +
+                "Ressourcen, falsche Manifest-Einträge, Platzhalter/TODOs oder tatsächlich abgeschnittene Dateien " +
+                "(Hinweis: Eine Anzeige mit dem Vermerk „gekürzt“ ist nur verkürzt dargestellt, die Datei ist vollständig)? " +
                 "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles korrekt ist."
-            val arr = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
-            for (i in 0 until arr.length()) out.put(arr.getJSONObject(i))
+            val obj = if (byGemini) extractJson(gmAsk(q)) else chefJson(q)
+            val arr = obj.optJSONArray("probleme") ?: JSONArray()
+            for (k in 0 until arr.length()) out.put(arr.getJSONObject(k))
         }
         return out
+    }
+
+    /** Endkontrolle: Gemini geht den gesamten fertigen Code in Häppchen durch, der Arbeiter korrigiert. */
+    private suspend fun endControl(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
+        if (!s.endControl) return finalCheck(plan, files)
+        Progress.phase = "Endkontrolle durch Gemini"
+        log("Gemini macht die Endkontrolle des gesamten Codes …")
+        val m = JSONObject().put("name", "Gesamtprojekt (Endkontrolle)").put("ziel", plan.optString("kurzfassung").take(400))
+        val probs = review(plan, m, files, files, byGemini = true)
+        if (probs.length() == 0) {
+            log("Gemini: Endkontrolle ohne Beanstandung.")
+            return emptyList()
+        }
+        log("Gemini fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
+        Progress.detail = "Korrektur nach der Endkontrolle"
+        val changed = applyProblems(files, probs, plan)
+        return files.filter { it.path in changed }
     }
 
     private suspend fun finalCheck(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
@@ -444,7 +505,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "Passen die Module zusammen? Prüfe fehlende Dateien, fehlende Abhängigkeiten, nicht deklarierte Activities/" +
             "Berechtigungen und Verweise auf nicht vorhandene Klassen oder Ressourcen. " +
             "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles passt."
-        val probs = extractJson(gmAsk(q)).optJSONArray("probleme") ?: JSONArray()
+        val probs = chefJson(q).optJSONArray("probleme") ?: JSONArray()
         if (probs.length() == 0) {
             log("Gemini: alles passt zusammen.")
             return emptyList()

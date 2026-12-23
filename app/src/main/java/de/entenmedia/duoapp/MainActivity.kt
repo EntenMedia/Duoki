@@ -360,6 +360,11 @@ fun SettingsScreen(vm: MainViewModel) {
     var modelMenu by remember { mutableStateOf(false) }
     var rpm by remember { mutableStateOf(s.rpm.toString()) }
     var nvPar by remember { mutableStateOf(s.nvParallel.toString()) }
+    var orKey by remember { mutableStateOf(s.orKey) }
+    var orModel by remember { mutableStateOf(s.orModel) }
+    var chefMode by remember { mutableStateOf(s.chefMode) }
+    var chefMenu by remember { mutableStateOf(false) }
+    var endCtl by remember { mutableStateOf(s.endControl) }
     var gm1 by remember { mutableStateOf(s.geminiKey1) }
     var gm2 by remember { mutableStateOf(s.geminiKey2) }
     var gmModel by remember { mutableStateOf(s.geminiModel) }
@@ -373,6 +378,10 @@ fun SettingsScreen(vm: MainViewModel) {
         s.rpm = rpm.toIntOrNull() ?: 38
         s.nvAuto = nvAuto
         s.nvParallel = nvPar.toIntOrNull() ?: 2
+        s.orKey = orKey
+        s.orModel = orModel
+        s.chefMode = chefMode
+        s.endControl = endCtl
         Catalog.sticky = null
         s.geminiKey1 = gm1; s.geminiKey2 = gm2; s.geminiModel = gmModel
         s.gmRpm = gmRpm.toIntOrNull() ?: 6
@@ -421,7 +430,35 @@ fun SettingsScreen(vm: MainViewModel) {
         Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
         Field("Gleichzeitige Nemotron-Aufgaben (1 bis 4, Standard 2)", nvPar, { nvPar = it.filter(Char::isDigit) }, number = true)
 
-        Text("Google Gemini (überwacht)", style = MaterialTheme.typography.titleMedium)
+        Text("Chef-KI (plant, verteilt, überwacht, prüft beim Bauen)", style = MaterialTheme.typography.titleMedium)
+        Box {
+            val chefLabel = when (chefMode) {
+                "gemini" -> "Gemini"
+                "nvidia" -> "NVIDIA-Modell (wie Arbeiter)"
+                else -> "INTELLECT-4 (OpenRouter)"
+            }
+            OutlinedButton(onClick = { chefMenu = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Chef: $chefLabel ▾")
+            }
+            DropdownMenu(expanded = chefMenu, onDismissRequest = { chefMenu = false }) {
+                listOf(
+                    "intellect" to "INTELLECT-4 (OpenRouter)",
+                    "gemini" to "Gemini",
+                    "nvidia" to "NVIDIA-Modell (wie Arbeiter)"
+                ).forEach { (k, label) ->
+                    DropdownMenuItem(text = { Text(label) }, onClick = { chefMode = k; chefMenu = false })
+                }
+            }
+        }
+        Field("OpenRouter-Schlüssel (openrouter.ai)", orKey, { orKey = it }, secret = true)
+        Field("OpenRouter-Modell-ID (kostenlos: …:free)", orModel, { orModel = it })
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Switch(endCtl, { endCtl = it })
+            Spacer(Modifier.width(8.dp))
+            Text("Endkontrolle des fertigen Codes durch Gemini")
+        }
+
+        Text("Google Gemini (Endkontrolle und Rückfall)", style = MaterialTheme.typography.titleMedium)
         Field("AI-Studio-Schlüssel 1", gm1, { gm1 = it }, secret = true)
         Field("AI-Studio-Schlüssel 2 (optional, wechselt automatisch)", gm2, { gm2 = it }, secret = true)
         Field("Gemini-Modell", gmModel, { gmModel = it })
@@ -486,6 +523,12 @@ fun StatusBar(vm: MainViewModel) {
                     "NVIDIA: ${Health.nvidia.text} · $used von ${vm.settings.rpm} pro Min. · ${Catalog.active(vm.settings).substringAfterLast('/')}",
                     fontSize = 12.sp
                 )
+            }
+            if (vm.settings.chefMode == "intellect") {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Dot(Health.openrouter)
+                    Text("Chef INTELLECT-4: ${Health.openrouter.text}", fontSize = 12.sp)
+                }
             }
             val last = vm.log.lastOrNull()
             if (vm.busy && last != null) {

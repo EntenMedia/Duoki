@@ -20,6 +20,19 @@ class Prefs(ctx: Context) {
     var rpm: Int
         get() = p.getInt("rpm", 38).coerceIn(1, 38)
         set(v) = p.edit().putInt("rpm", v.coerceIn(1, 38)).apply()
+    var orKey: String
+        get() = get("orKey")
+        set(v) = put("orKey", v)
+    var orModel: String
+        get() = get("orModel", "prime-intellect/intellect-4:free")
+        set(v) = put("orModel", v)
+    /** intellect = INTELLECT-4 über OpenRouter, gemini, nvidia = wie Arbeiter-Modell */
+    var chefMode: String
+        get() = get("chefMode", "intellect")
+        set(v) = put("chefMode", v)
+    var endControl: Boolean
+        get() = p.getBoolean("endControl", true)
+        set(v) = p.edit().putBoolean("endControl", v).apply()
     var nvParallel: Int
         get() = p.getInt("nvParallel", 2).coerceIn(1, 4)
         set(v) = p.edit().putInt("nvParallel", v.coerceIn(1, 4)).apply()
