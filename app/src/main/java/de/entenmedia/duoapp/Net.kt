@@ -14,6 +14,7 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -211,6 +212,11 @@ class OpenRouter(private val s: Prefs) {
         }
 }
 
+/** Gemini-Schlüssel, deren Tageslimit erreicht ist (für eine Stunde gesperrt). */
+object GeminiBlock {
+    val until = ConcurrentHashMap<String, Long>()
+}
+
 class Gemini(private val s: Prefs) {
     private var idx = 0
     private val client = Http.client.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
@@ -223,7 +229,13 @@ class Gemini(private val s: Prefs) {
             val text = user.take(120_000)
             for (attempt in 0 until 6) {
                 Limits.gm.acquire()
-                val key = keys[(idx + attempt) % keys.size]
+                val now = System.currentTimeMillis()
+                val active = keys.filter { (GeminiBlock.until[it] ?: 0L) < now }
+                if (active.isEmpty()) {
+                    Health.gemini = Status(3, "Tageslimit erreicht")
+                    throw IOException("Gemini: Tageslimit erreicht")
+                }
+                val key = active[(idx + attempt) % active.size]
                 val body = JSONObject()
                     .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
                     .put(
@@ -258,6 +270,11 @@ class Gemini(private val s: Prefs) {
                 }
                 lastErr = "HTTP $code: ${resp.take(300)}"
                 Health.gemini = statusForCode(code)
+                if (code == 429 && (resp.contains("PerDay", true) || resp.contains("per day", true))) {
+                    GeminiBlock.until[key] = System.currentTimeMillis() + 60 * 60_000L
+                    Health.gemini = Status(3, "Tageslimit erreicht")
+                    continue
+                }
                 if (code == 429 || code == 403 || code >= 500) {
                     delay(minOf(60_000L, 5_000L shl attempt))
                     continue

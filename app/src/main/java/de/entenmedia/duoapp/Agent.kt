@@ -49,6 +49,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val gm = Gemini(s)
     private val orouter = OpenRouter(s)
     private var warnedNoKey = false
+    private var warnedGemini = false
 
     init {
         Limits.nv.max = s.rpm.coerceIn(1, 38)
@@ -85,6 +86,35 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return gm.ask(supervisor, user, json = true)
     }
 
+    /** Nemotron beantwortet eine Gemini-Aufgabe, mit einer Wiederholung bei ungültigem JSON. */
+    private suspend fun workerJson(user: String): JSONObject {
+        var last: JSONException? = null
+        for (attempt in 1..2) {
+            try {
+                return extractJson(nvChat(supervisor, user))
+            } catch (e: JSONException) {
+                last = e
+            }
+        }
+        throw IOException("Nemotron lieferte kein gültiges JSON: ${last?.message?.take(120)}")
+    }
+
+    /** Gemini-Aufgabe; ist Gemini am Limit, ausgefallen oder ohne Schlüssel, übernimmt Nemotron automatisch. */
+    private suspend fun geminiJson(user: String): JSONObject {
+        h.gate()
+        try {
+            return extractJson(gm.ask(supervisor, user, json = true))
+        } catch (e: IOException) {
+            if (!warnedGemini) {
+                warnedGemini = true
+                log("Gemini ist nicht verfügbar (${e.message?.take(90)}) – Nemotron übernimmt diese Aufgaben.")
+            }
+        } catch (e: JSONException) {
+            log("Gemini lieferte kein gültiges JSON – Nemotron übernimmt diese Aufgabe.")
+        }
+        return workerJson(user)
+    }
+
     /**
      * Anfrage an die Chef-KI (Standard: INTELLECT-4 über OpenRouter). Fällt sie aus oder liefert kein gültiges
      * JSON, übernimmt Gemini diese eine Aufgabe.
@@ -92,7 +122,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private suspend fun chefJson(user: String): JSONObject {
         h.gate()
         when (s.chefMode) {
-            "gemini" -> return extractJson(gmAsk(user))
+            "gemini" -> return geminiJson(user)
             "nvidia" -> {
                 try {
                     return extractJson(nvChat(supervisor, user))
@@ -117,7 +147,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 }
             }
         }
-        return extractJson(gmAsk(user))
+        return geminiJson(user)
     }
 
     // ---------- Hauptablauf ----------
@@ -468,7 +498,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 "Ressourcen, falsche Manifest-Einträge, Platzhalter/TODOs oder tatsächlich abgeschnittene Dateien " +
                 "(Hinweis: Eine Anzeige mit dem Vermerk „gekürzt“ ist nur verkürzt dargestellt, die Datei ist vollständig)? " +
                 "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles korrekt ist."
-            val obj = if (byGemini) extractJson(gmAsk(q)) else chefJson(q)
+            val obj = if (byGemini) geminiJson(q) else chefJson(q)
             val arr = obj.optJSONArray("probleme") ?: JSONArray()
             for (k in 0 until arr.length()) out.put(arr.getJSONObject(k))
         }
