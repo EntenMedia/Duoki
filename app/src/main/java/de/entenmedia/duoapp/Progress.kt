@@ -3,6 +3,7 @@ package de.entenmedia.duoapp
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
@@ -18,6 +19,10 @@ object Progress {
     var filesDone by mutableIntStateOf(0)
     var startedAt by mutableLongStateOf(0L)
     var startFraction by mutableStateOf(0f)
+    var reqTotal by mutableIntStateOf(0)
+    var reqDone by mutableIntStateOf(0)
+    val openItems = mutableStateListOf<String>()
+    val buildErrors = mutableStateListOf<String>()
 
     fun begin(t: String) {
         active = true
@@ -30,6 +35,10 @@ object Progress {
         filesDone = 0
         startedAt = System.currentTimeMillis()
         startFraction = 0f
+        reqTotal = 0
+        reqDone = 0
+        openItems.clear()
+        buildErrors.clear()
     }
 
     /** Beim Start (oder Fortsetzen) der Modul-Arbeit. */

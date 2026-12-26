@@ -235,6 +235,22 @@ class GitHub(private val s: Prefs) {
         "Kein fehlgeschlagener Job gefunden."
     }
 
+    /** Das ganze Log des fehlgeschlagenen Jobs (die Fehlerzeilen stehen oft weit oberhalb des Endes). */
+    suspend fun fullFailedLog(full: String, runId: Long): String = io {
+        val jobs = api("GET", "/repos/$full/actions/runs/$runId/jobs").getJSONArray("jobs")
+        for (i in 0 until jobs.length()) {
+            val j = jobs.getJSONObject(i)
+            if (j.optString("conclusion") == "failure") {
+                val req = Request.Builder().url("https://api.github.com/repos/$full/actions/jobs/${j.getLong("id")}/logs")
+                    .header("Authorization", "Bearer ${s.ghToken}")
+                    .header("Accept", "application/vnd.github+json").get().build()
+                val (_, t) = Http.call(req)
+                return@io t.takeLast(800_000)
+            }
+        }
+        "Kein fehlgeschlagener Job gefunden."
+    }
+
     suspend fun downloadApk(full: String, runId: Long, out: File): File = io {
         val arts = api("GET", "/repos/$full/actions/runs/$runId/artifacts").getJSONArray("artifacts")
         if (arts.length() == 0) throw IOException("Kein Build-Artefakt gefunden")

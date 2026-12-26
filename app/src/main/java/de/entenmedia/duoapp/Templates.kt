@@ -30,7 +30,7 @@ jobs:
         with:
           gradle-version: 8.9
 """ + LICENSES + KEYSTORE + """      - name: APK bauen
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug --console=plain
       - uses: actions/upload-artifact@v4
         with:
           name: apk
@@ -87,7 +87,7 @@ jobs:
           npx cap sync android
 """ + LICENSES + KEYSTORE + """      - name: APK bauen
         working-directory: android
-        run: ./gradlew assembleDebug --stacktrace --console=plain
+        run: ./gradlew assembleDebug --console=plain
       - uses: actions/upload-artifact@v4
         with:
           name: apk

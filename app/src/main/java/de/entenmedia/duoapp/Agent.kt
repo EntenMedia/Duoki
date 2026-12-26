@@ -35,19 +35,28 @@ class AgentHooks(
     /** Wartet, solange pausiert ist. */
     val gate: suspend () -> Unit,
     /** Sichert Dateien und Fortschritt sofort (Wiederaufnahme nach Unterbrechung). */
-    val save: suspend (List<PFile>, JSONObject) -> Unit
+    val save: suspend (List<PFile>, JSONObject) -> Unit,
+    /** Lädt die gespeicherte Web-App unsichtbar und liefert die Konsolenfehler. */
+    val selfTest: suspend () -> List<String> = { emptyList() }
 )
 
+/** Ein offener Punkt der Mängelliste. */
+class Mangel(val path: String, val problem: String, val art: String)
+
 /**
- * Schrittweise Arbeitsteilung:
- * - Gemini bekommt nur kleine Häppchen (Kurzfassung, dann je Modul nur dessen Dateien) und höchstens
- *   wenige Anfragen pro Minute.
- * - Nemotron schreibt allen Code (höchstens 38 Anfragen/Minute) und bekommt die volle Beschreibung.
+ * Ablauf:
+ * - Der Chef bekommt die ganze Beschreibung, zerlegt sie in nummerierte Anforderungen, plant Module und legt
+ *   einen Schnittstellen-Vertrag fest. Der Projektrahmen kommt aus einer geprüften Vorlage.
+ * - Nemotron schreibt den Code (Sofort-Prüfung jeder Datei), der Chef kontrolliert jedes Modul.
+ * - Am Ende: Verweisprüfung, Selbsttest (Web), Endkontrolle durch Gemini mit Anforderungsabgleich und Nachbesserung
+ *   aller offenen Punkte.
  */
 class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val nv = Nemotron(s) { t -> h.log(t) }
     private val gm = Gemini(s)
     private var warnedGemini = false
+    private val offen = mutableListOf<Mangel>()
+    private var planRef: JSONObject? = null
 
     init {
         Limits.nv.max = s.rpm.coerceIn(1, 38)
@@ -60,12 +69,13 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val coder = "Du bist ein erfahrener Android-Entwickler. Gib ausschließlich den vollständigen Inhalt der " +
         "angeforderten Datei aus – ohne Erklärung und ohne Markdown-Zäune. Der Code muss kompilieren, vollständig sein, " +
         "ohne Platzhalter und ohne TODOs; jede geplante Funktion muss wirklich implementiert sein und funktionieren. " +
-        "Die App muss auf Handy, Tablet und Android TV laufen (TV: Leanback-Launcher, Fokus-Bedienung per Fernbedienung). " +
+        "Die App muss auf Handy, Tablet und Android TV laufen (TV: Fokus-Bedienung per Fernbedienung). " +
         "Bei Web-Technik (Capacitor): alle Web-Dateien liegen in www/ (index.html als Einstieg), nur HTML, CSS und " +
         "JavaScript ohne Build-Werkzeuge, Tailwind CSS über das Script https://cdn.tailwindcss.com, Stil wie shadcn/ui, " +
         "relative Pfade, keine Module von fremden Servern außer Tailwind. " +
         "Halte jede Datei kompakt (höchstens etwa 200 Zeilen) und schreibe sie immer bis zum Ende. Platzhalter wie " +
-        "TODO, „...“ oder „Rest wie oben“ sind verboten; leere Dateien ebenfalls."
+        "TODO, „...“ oder „Rest wie oben“ sind verboten; leere Dateien ebenfalls. Halte dich exakt an den " +
+        "Schnittstellen-Vertrag und die Namen im Symbolindex; erfinde keine Namen, die dort fehlen."
 
     private fun log(t: String) = h.log(t)
 
@@ -84,11 +94,6 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private suspend fun nvChatFull(system: String, user: String): ChatResult {
         h.gate()
         return nv.chatFull(system, user)
-    }
-
-    private suspend fun gmAsk(user: String): String {
-        h.gate()
-        return gm.ask(supervisor, user, json = true)
     }
 
     /** Nemotron beantwortet eine Gemini-Aufgabe, mit einer Wiederholung bei ungültigem JSON. */
@@ -136,18 +141,50 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return geminiJson(user)
     }
 
+    // ---------- Mängelliste ----------
+
+    private fun addOpen(path: String, problem: String, art: String) {
+        if (offen.none { it.path == path && it.problem == problem }) offen.add(Mangel(path, problem, art))
+        syncOpen()
+    }
+
+    private fun syncOpen() {
+        Progress.openItems.clear()
+        for (m in offen) Progress.openItems.add("${m.path}: ${m.problem.take(140)}")
+        val arr = JSONArray()
+        for (m in offen) arr.put(JSONObject().put("pfad", m.path).put("problem", m.problem).put("art", m.art))
+        planRef?.put("offen", arr)
+    }
+
+    private fun loadOpen(plan: JSONObject) {
+        offen.clear()
+        val a = plan.optJSONArray("offen") ?: return
+        for (i in 0 until a.length()) {
+            val o = a.getJSONObject(i)
+            offen.add(Mangel(o.optString("pfad"), o.optString("problem"), o.optString("art")))
+        }
+        syncOpen()
+    }
+
     // ---------- Hauptablauf ----------
 
-    suspend fun generate(prompt: String, saved: JSONObject?, existing: List<PFile>): GenResult {
+    suspend fun generate(prompt: String, saved: JSONObject?, existing: List<PFile>, tech: String, projectName: String): GenResult {
         val files = existing.map { PFile(it.path, it.content) }.toMutableList()
         val plan: JSONObject
         if (saved != null && saved.optJSONArray("module") != null) {
             plan = saved
+            planRef = plan
+            loadOpen(plan)
             log("Fortsetzen mit dem gesicherten Plan.")
         } else {
-            plan = makePlan(prompt)
-            save(emptyList(), plan)
+            plan = makePlan(prompt, tech, projectName)
+            planRef = plan
+            val scaffold = Scaffold.files(tech, projectName, plan.optString("paket"))
+            files.addAll(scaffold)
+            log("Der Projektrahmen (Build-Dateien, Manifest, Workflow) wurde aus der geprüften Vorlage angelegt.")
+            save(scaffold, plan)
         }
+        Progress.reqTotal = plan.optJSONArray("anforderungen")?.length() ?: 0
         val done = plan.optJSONArray("fertig") ?: JSONArray().also { plan.put("fertig", it) }
         val modules = plan.getJSONArray("module")
         Progress.startRun(modules.length(), done.length())
@@ -173,15 +210,20 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             Progress.filesDone = 0
             save(mine, plan)
         }
-        Progress.phase = "Abschlussprüfung"
-        Progress.detail = "Gemini prüft, ob alle Module zusammenpassen"
 
         Progress.phase = "Verweisprüfung"
         Progress.detail = "Prüft ohne KI, ob alle verwendeten Dateien und Ressourcen vorhanden und nicht leer sind"
         val refChanged = refCheck(plan, files)
         if (refChanged.isNotEmpty()) save(refChanged, plan)
+
+        val testChanged = selfTestWeb(plan, files)
+        if (testChanged.isNotEmpty()) save(testChanged, plan)
+
         val changed = endControl(plan, files)
         if (changed.isNotEmpty()) save(changed, plan)
+
+        val fixed = nachbessern(plan, files)
+        if (fixed.isNotEmpty()) save(fixed, plan)
 
         if (files.none { it.path.startsWith(".github/workflows/") }) {
             val st = plan.optString("stack")
@@ -195,23 +237,65 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             save(listOf(wf), plan)
         }
         plan.put("komplett", true)
+        if (offen.isEmpty()) {
+            log("Alle Punkte der Mängelliste sind erledigt.")
+        } else {
+            log("Offene Punkte (${offen.size}), die die KI nicht lösen konnte:")
+            for (m in offen) log("• ${m.path}: ${m.problem.take(200)}")
+        }
         save(emptyList(), plan)
         return GenResult(files, plan)
     }
 
-    /** Wertet ein fehlgeschlagenes CI-Log aus und liefert nur geänderte/neue Dateien zurück. */
-    suspend fun fixFromBuildLog(files: List<PFile>, buildLog: String, plan: JSONObject): List<PFile> {
+    // ---------- Build-Fehler beheben ----------
+
+    private fun isBuildFile(p: String): Boolean =
+        p.endsWith("build.gradle.kts") || p.endsWith("settings.gradle.kts") || p.endsWith("AndroidManifest.xml") ||
+            p == "package.json" || p == "capacitor.config.json" || p == "gradle.properties"
+
+    /**
+     * Behebt die echten Fehlerzeilen eines Builds. Die Originalzeilen gehen direkt an Nemotron; ein Gedächtnis
+     * verhindert, dass dieselbe Reparatur immer wieder versucht wird.
+     */
+    suspend fun fixBuild(
+        files: List<PFile>, errors: List<String>, history: MutableList<String>,
+        attempts: MutableMap<String, Int>, plan: JSONObject
+    ): List<PFile> {
         val work = files.map { PFile(it.path, it.content) }.toMutableList()
-        val rel = relevant(work, buildLog)
-        val q = "Der Android-Build auf GitHub ist fehlgeschlagen. Ende des Logs:\n${buildLog.takeLast(8000)}\n\n" +
-            "Alle Dateien im Projekt:\n${work.joinToString("\n") { "- ${it.path}" }.take(6000)}\n\n" +
-            "Betroffene Dateien:\n${dump(rel)}\n\n" +
-            "Finde die konkreten Ursachen (fehlende Importe, falsche Versionen, fehlende Dateien/Ressourcen, Syntaxfehler) " +
-            "und nenne für jede Datei das Problem und die Lösung. " +
-            "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]}"
-        val probs = chefJson(q).optJSONArray("probleme") ?: JSONArray()
-        if (probs.length() == 0) throw IOException("Gemini fand im Build-Log keine behebbare Ursache")
+        val named = BuildErrors.fileNames(errors)
+        var targets = work.filter { it.path.substringAfterLast('/') in named }
+        if (targets.isEmpty()) targets = work.filter { isBuildFile(it.path) }
+        if (targets.isEmpty()) throw IOException("Der Fehler nennt keine Datei des Projekts: ${errors.firstOrNull()?.take(200)}")
+        val probs = JSONArray()
+        for (t in targets.take(8)) {
+            val n = (attempts[t.path] ?: 0) + 1
+            attempts[t.path] = n
+            if (n > 5) {
+                val text = "${t.path}: Build-Fehler bleibt trotz 5 Reparaturen – ${errors.firstOrNull()?.take(160)}"
+                if (!Progress.openItems.contains(text)) Progress.openItems.add(text)
+                continue
+            }
+            val base = t.path.substringAfterLast('/')
+            val own = errors.filter { it.contains(base) }.ifEmpty { errors }
+            val strategy = if (n >= 3) {
+                " Frühere Reparaturen dieser Datei haben nicht geholfen. Schreibe sie grundlegend neu, einfacher und " +
+                    "robuster, und verwende nur die vorhandenen Bibliotheken."
+            } else {
+                ""
+            }
+            probs.put(
+                JSONObject().put("pfad", t.path)
+                    .put(
+                        "problem",
+                        "Build-Fehler (Originalzeilen):\n${own.joinToString("\n").take(3500)}\n\n" +
+                            "Bisherige Versuche:\n${history.takeLast(6).joinToString("\n").ifEmpty { "(keine)" }}"
+                    )
+                    .put("loesung", "Ursache beheben.$strategy")
+            )
+        }
+        if (probs.length() == 0) throw IOException("Alle betroffenen Dateien wurden schon mehrfach repariert – siehe offene Punkte.")
         val changed = applyProblems(work, probs, plan)
+        history.add("Fehler: ${errors.firstOrNull()?.take(150)} → geändert: ${changed.joinToString()}")
         return work.filter { it.path in changed }
     }
 
@@ -253,40 +337,136 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
 
     // ---------- Planung ----------
 
-    private suspend fun compress(prompt: String): String {
-        log("Die Beschreibung ist lang – Nemotron erstellt eine Kurzfassung für Gemini …")
-        val r = nvChat(
-            "Du fasst Projektbeschreibungen knapp zusammen. Gib nur den Text aus.",
-            "Fasse diese App-Beschreibung auf höchstens 1200 Zeichen zusammen: Zweck, Plattformen, Sprache/Technik " +
-                "falls genannt und ALLE Funktionen als kurze Stichpunkte. Keine Details, nichts weglassen.\n\n$prompt"
-        )
-        return stripFence(r).take(1500)
+    private fun splitText(t: String, size: Int): List<String> {
+        val out = mutableListOf<String>()
+        var start = 0
+        while (start < t.length) {
+            var end = minOf(t.length, start + size)
+            if (end < t.length) {
+                val nl = t.lastIndexOf('\n', end)
+                if (nl > start + size / 2) end = nl
+            }
+            out.add(t.substring(start, end))
+            start = end
+        }
+        return out
     }
 
-    private suspend fun makePlan(prompt: String): JSONObject {
-        val brief = if (prompt.length > 1500) compress(prompt) else prompt
-        log("Gemini erhält nur die Kurzfassung (${brief.length} Zeichen) und wählt Sprache/Framework …")
-        val plan = chefJson(
-            (
-                "Kurzfassung der gewünschten App:\n$brief\n\n" +
-                    "Baue eine ECHTE Android-App (APK) für Handy, Tablet und Android TV. Nimm STANDARDMÄSSIG Web-Technik " +
-                    "(HTML, CSS, JavaScript) verpackt mit Capacitor 6, weil der Nutzer das Ergebnis dann sofort in einer " +
-                    "Vorschau sehen und testen kann (Stack-Name: \"Capacitor\"). Nur wenn die App zwingend Gerätefunktionen " +
-                    "braucht, die Web nicht kann, wähle natives Kotlin mit Jetpack Compose (dann Stack-Name \"Kotlin\") " +
-                    "oder Flutter. Begründe kurz. Teile die App in 4 bis 12 Module (Arbeitspakete). Das erste Modul ist " +
-                    "immer das Grundgerüst; bei Capacitor: package.json (Abhängigkeiten @capacitor/core und " +
-                    "@capacitor/android in Version ^6.2.0, @capacitor/cli ^6.2.0 als devDependency), capacitor.config.json " +
-                    "(appId, appName, webDir \"www\") und www/index.html; bei Kotlin: Gradle-Dateien, Manifest, " +
-                    "Ressourcen, Theme. Pro Modul nur Name und ein Satz Ziel; keine Dateien aufzählen. Halte die Module klein, damit später jede Datei unter etwa 200 Zeilen bleibt.\n" +
-                    "JSON: {\"stack\":\"...\",\"grund\":\"...\",\"module\":[{\"name\":\"...\",\"ziel\":\"...\"}]}"
+    /** Zerlegt die ganze Beschreibung in nummerierte Anforderungen im Wortlaut des Nutzers – nichts wird weggelassen. */
+    private suspend fun extractRequirements(prompt: String): JSONArray {
+        val parts = if (prompt.length <= 60_000) listOf(prompt) else splitText(prompt, 55_000)
+        val out = JSONArray()
+        var n = 0
+        for ((pi, part) in parts.withIndex()) {
+            Progress.detail = "Anforderungen aus der Beschreibung ziehen (Teil ${pi + 1} von ${parts.size})"
+            val obj = chefJson(
+                "Zerlege die folgende Projektbeschreibung in einzelne, genau formulierte Anforderungen. Jede genannte " +
+                    "Funktion, jeder Design- oder Bedienwunsch und jede Randbedingung ist eine eigene Anforderung. " +
+                    "Übernimm den Wortlaut des Nutzers so genau wie möglich (nur Wiederholungen darfst du zusammenfassen). " +
+                    "Lasse NICHTS weg. Das ist Teil ${pi + 1} von ${parts.size}.\n\nBeschreibung:\n$part\n\n" +
+                    "JSON: {\"anforderungen\":[{\"id\":\"A1\",\"text\":\"...\"}]}"
             )
+            val arr = obj.optJSONArray("anforderungen") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val t = arr.getJSONObject(i).optString("text").trim()
+                if (t.isNotEmpty()) {
+                    n++
+                    out.put(JSONObject().put("id", "A$n").put("text", t))
+                }
+            }
+        }
+        if (out.length() == 0) out.put(JSONObject().put("id", "A1").put("text", prompt.take(2000)))
+        return out
+    }
+
+    private suspend fun makePlan(prompt: String, tech: String, name: String): JSONObject {
+        val web = tech != "kotlin"
+        Progress.phase = "Planung"
+        log("Der Chef zerlegt deine Beschreibung in einzelne Anforderungen …")
+        val reqs = extractRequirements(prompt)
+        log("Der Chef hat ${reqs.length()} Anforderungen erfasst.")
+        val pkg = Scaffold.pkg(name)
+        val rahmen = Scaffold.rahmen(web, pkg)
+        val reqText = (0 until reqs.length()).joinToString("\n") {
+            val o = reqs.getJSONObject(it)
+            "${o.optString("id")}: ${o.optString("text")}"
+        }
+        Progress.detail = "Der Chef plant die Module"
+        val basis = if (prompt.length <= 100_000) "Vollständige Beschreibung des Nutzers:\n$prompt\n\n" else ""
+        val plan = chefJson(
+            basis + "Anforderungen (nummeriert, im Wortlaut des Nutzers):\n$reqText\n\n" +
+                "Die Technik ist festgelegt: ${if (web) "Web (HTML, CSS, JavaScript) mit Capacitor 6" else "natives Kotlin mit Jetpack Compose"}. " +
+                "Der Projektrahmen existiert bereits und wird nicht geplant:\n$rahmen\n\n" +
+                "Teile die App in 4 bis 12 Module (Arbeitspakete) und ordne JEDE Anforderung mindestens einem Modul zu " +
+                "(über die IDs). Das erste Modul enthält die Startseite bzw. MainActivity und die Grundstruktur der " +
+                "Oberfläche. Pro Modul nur Name, ein Satz Ziel und die Anforderungs-IDs; keine Dateien aufzählen. Halte " +
+                "die Module klein, damit später jede Datei unter etwa 200 Zeilen bleibt.\n" +
+                "JSON: {\"module\":[{\"name\":\"...\",\"ziel\":\"...\",\"anforderungen\":[\"A1\",\"A2\"]}]}"
         )
-        if ((plan.optJSONArray("module")?.length() ?: 0) == 0) throw IOException("Der Plan enthält keine Module")
-        plan.put("kurzfassung", brief)
+        val modules = plan.optJSONArray("module")
+        if (modules == null || modules.length() == 0) throw IOException("Der Plan enthält keine Module")
+        // jede Anforderung muss einem Modul zugeordnet sein
+        val assigned = HashSet<String>()
+        for (i in 0 until modules.length()) {
+            val ids = modules.getJSONObject(i).optJSONArray("anforderungen") ?: continue
+            for (k in 0 until ids.length()) assigned.add(ids.optString(k))
+        }
+        val last = modules.getJSONObject(modules.length() - 1)
+        val lastIds = last.optJSONArray("anforderungen") ?: JSONArray().also { last.put("anforderungen", it) }
+        for (i in 0 until reqs.length()) {
+            val id = reqs.getJSONObject(i).optString("id")
+            if (id !in assigned) lastIds.put(id)
+        }
+        plan.put("stack", if (web) "Capacitor" else "Kotlin")
+        plan.put("tech", if (web) "web" else "kotlin")
+        plan.put("paket", pkg)
+        plan.put("rahmen", rahmen)
+        plan.put("anforderungen", reqs)
+        plan.put("kurzfassung", prompt.take(1500))
         plan.put("fertig", JSONArray())
         plan.put("komplett", false)
-        log("Gewählt: ${plan.optString("stack")} – ${plan.optString("grund")}")
+        plan.put("vertrag", makeContract(plan, reqText))
+        log("Technik: ${plan.optString("stack")} – ${modules.length()} Module.")
         return plan
+    }
+
+    /** Schnittstellen-Vertrag: gemeinsame Namen, an die sich alle Module (auch parallel geschriebene Dateien) halten. */
+    private suspend fun makeContract(plan: JSONObject, reqText: String): String {
+        Progress.detail = "Der Chef legt gemeinsame Namen und Schnittstellen fest"
+        val modules = plan.getJSONArray("module")
+        val overview = (0 until modules.length()).joinToString("\n") {
+            "- ${modules.getJSONObject(it).optString("name")}: ${modules.getJSONObject(it).optString("ziel")}"
+        }
+        val q = "Anforderungen:\n$reqText\n\nModule:\n$overview\n\nProjektrahmen:\n${plan.optString("rahmen")}\n\n" +
+            "Lege einen SCHNITTSTELLEN-VERTRAG fest, an den sich alle Module halten müssen, damit die Teile später " +
+            "zusammenpassen: gemeinsame Datenstrukturen (Namen und Felder), Funktionen, die Module untereinander aufrufen " +
+            "(Name, Parameter, Rückgabe), bei Web die Element-IDs, CSS-Klassen, Ereignisnamen und Speicher-Schlüssel " +
+            "(localStorage), bei Kotlin die Klassen-, Funktions- und Routennamen. Höchstens etwa 5000 Zeichen, nur " +
+            "Namen und Signaturen, kein Code. JSON: {\"vertrag\":\"...\"}"
+        return try {
+            chefJson(q).optString("vertrag").take(8000)
+        } catch (e: JSONException) {
+            ""
+        } catch (e: IOException) {
+            ""
+        }
+    }
+
+    private fun modReq(plan: JSONObject, m: JSONObject): String {
+        val ids = m.optJSONArray("anforderungen") ?: return ""
+        val reqs = plan.optJSONArray("anforderungen") ?: return ""
+        val map = HashMap<String, String>()
+        for (i in 0 until reqs.length()) {
+            val o = reqs.getJSONObject(i)
+            map[o.optString("id")] = o.optString("text")
+        }
+        val sb = StringBuilder()
+        for (i in 0 until ids.length()) {
+            val id = ids.optString(i)
+            val t = map[id]
+            if (t != null) sb.append("- $id: $t\n")
+        }
+        return sb.toString()
     }
 
     // ---------- Module ----------
@@ -303,7 +483,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         Progress.filesTotal = list.size
         Progress.filesDone = 0
         val parallel = if (first) 1 else s.nvParallel.coerceIn(1, 4)
-        if (first) log("Das Grundgerüst wird Datei für Datei nacheinander geschrieben.")
+        if (first) log("Das erste Modul wird Datei für Datei nacheinander geschrieben.")
         else if (parallel > 1) log("Nemotron schreibt bis zu $parallel Dateien gleichzeitig.")
         val siblings = list.joinToString("\n") { "- ${it.first}: ${it.second}" }
         val results = arrayOfNulls<PFile>(list.size)
@@ -348,14 +528,14 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         mine.addAll(results.filterNotNull())
         var toCheck: List<PFile> = mine
         for (round in 1..3) {
-            log("Gemini prüft Modul „$name“ (Runde $round) …")
-            Progress.detail = "Gemini prüft das Modul (Runde $round)"
+            log("Der Chef prüft Modul „$name“ (Runde $round) …")
+            Progress.detail = "Der Chef prüft das Modul (Runde $round)"
             val probs = review(plan, m, toCheck, all + mine)
             if (probs.length() == 0) {
-                log("Gemini: keine Probleme.")
+                log("Chef: keine Probleme.")
                 break
             }
-            log("Gemini fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
+            log("Der Chef fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
             val work = (all + mine).toMutableList()
             val changed = applyProblems(work, probs, plan)
             for (p in changed) {
@@ -397,12 +577,14 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "- ${modules.getJSONObject(it).optString("name")}: ${modules.getJSONObject(it).optString("ziel")}"
         }
         val known = all.joinToString("\n") { "- ${it.path}" }
-        val user = "Vollständige Projektbeschreibung:\n${prompt.take(30000)}\n\nStack: ${plan.optString("stack")}\n" +
+        val user = "Vollständige Projektbeschreibung:\n${prompt.take(30000)}\n\nProjektrahmen (fest, existiert bereits):\n" +
+            "${plan.optString("rahmen")}\n\nSchnittstellen-Vertrag:\n${plan.optString("vertrag").take(6000)}\n\n" +
             "Module:\n$overview\n\nBereits vorhandene Dateien:\n$known\n\n" +
+            "Anforderungen dieses Moduls (Wortlaut des Nutzers):\n${modReq(plan, m)}\n" +
             "Liste ALLE Dateien auf, die für das Modul „${m.optString("name")}“ (${m.optString("ziel")}) neu erstellt " +
-            "werden müssen, damit es vollständig funktioniert und mit den anderen Modulen zusammenpasst. Keine " +
-            "Binärdateien, keine bereits vorhandenen Dateien. Bei Capacitor keinen android/-Ordner und keine " +
-            "Workflow-Datei anlegen (beides entsteht automatisch im Build). Plane die Dateien so, dass jede höchstens " +
+            "werden müssen, damit jede dieser Anforderungen vollständig funktioniert und mit den anderen Modulen " +
+            "zusammenpasst. Keine Binärdateien, keine bereits vorhandenen Dateien, keine Build-Dateien, kein Manifest " +
+            "und keine Workflow-Datei (der Projektrahmen existiert bereits). Plane die Dateien so, dass jede höchstens " +
             "etwa 200 Zeilen lang wird; teile größere Bereiche in mehrere Dateien. " +
             "Nur JSON: {\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\"}]}"
         var lastErr = ""
@@ -440,10 +622,14 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 total += f.content.length
             }
         }
-        val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\nStack: ${plan.optString("stack")}\n" +
-            "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n\n" +
+        val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\n" +
+            "Projektrahmen (fest, nicht ändern):\n${plan.optString("rahmen")}\n\n" +
+            "Schnittstellen-Vertrag (verbindlich):\n${plan.optString("vertrag").take(6000)}\n\n" +
+            "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
+            "Anforderungen dieses Moduls (Wortlaut des Nutzers):\n${modReq(plan, m)}\n" +
             "Alle geplanten Dateien dieses Moduls (einige werden gleichzeitig geschrieben; verwende exakt diese Namen " +
             "und Pfade für Verweise):\n$siblings\n\n" +
+            "Vorhandene Namen im Projekt (Symbolindex):\n${Symbols.build(done, 8000)}\n\n" +
             "Bereits geschriebene Dateien:\n$ctx\n" +
             "Schreibe jetzt vollständig die Datei: $path\nZweck: $purpose" +
             (if (hint.isNotBlank()) "\n\n$hint" else "")
@@ -458,15 +644,18 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     ): String {
         var hint = ""
         var last = ""
+        var lastProblem = ""
         for (attempt in 0..2) {
             val r = writeFile(prompt, plan, m, done, path, purpose, siblings, hint)
             last = r.first
             val problem = Validator.check(path, last, r.second) ?: return last
+            lastProblem = problem
             log("Qualitätskontrolle: $path – $problem (Versuch ${attempt + 1} von 3)")
             hint = "ACHTUNG: Deine letzte Fassung war fehlerhaft: $problem. Schreibe die Datei jetzt NEU, vollständig und " +
                 "bis zum Ende. Halte sie unter etwa 200 Zeilen und schreibe nur das Nötige."
         }
-        log("Warnung: $path bleibt auffällig – die Prüfung durch den Chef kümmert sich darum.")
+        log("Hinweis: $path bleibt auffällig – sie kommt auf die Mängelliste und wird am Ende nachgebessert.")
+        addOpen(path, lastProblem, "validator")
         return last
     }
 
@@ -496,35 +685,78 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     }
 
     private suspend fun review(
-        plan: JSONObject, m: JSONObject, check: List<PFile>, all: List<PFile>, byGemini: Boolean = false
+        plan: JSONObject, m: JSONObject, check: List<PFile>, all: List<PFile>,
+        byGemini: Boolean = false, covered: MutableSet<String>? = null
     ): JSONArray {
+        val reqs = plan.optJSONArray("anforderungen")
+        val reqLine = if (covered != null && reqs != null) {
+            "Anforderungen des Nutzers:\n" + (0 until reqs.length()).joinToString("\n") {
+                "- ${reqs.getJSONObject(it).optString("id")}: ${reqs.getJSONObject(it).optString("text")}".take(500)
+            } + "\n\n"
+        } else {
+            ""
+        }
         val head = "Stack: ${plan.optString("stack")}\n" +
-            "Gesamtziel (Kurzfassung): ${plan.optString("kurzfassung").take(1500)}\n" +
+            "Gesamtziel (Anfang der Beschreibung): ${plan.optString("kurzfassung").take(1500)}\n" +
             "Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
-            "Alle Dateien im Projekt:\n${all.joinToString("\n") { "- ${it.path}" }.take(8000)}\n\n"
+            (modReq(plan, m).let { if (it.isNotBlank()) "Anforderungen dieses Moduls:\n$it" else "" }) +
+            (plan.optString("vertrag").let { if (it.isNotBlank()) "Schnittstellen-Vertrag:\n${it.take(3000)}\n" else "" }) +
+            "Alle Dateien im Projekt:\n${all.joinToString("\n") { "- ${it.path}" }.take(8000)}\n\n" +
+            "Namen im Projekt (Symbolindex; Querverweise müssen dazu passen):\n${Symbols.build(all, 10_000)}\n\n" + reqLine
         val out = JSONArray()
         val parts = chunks(check, 50_000)
         for ((ci, chunk) in parts.withIndex()) {
             if (byGemini) Progress.detail = "Gemini prüft Teil ${ci + 1} von ${parts.size}"
             val q = head + "Zu prüfende Dateien:\n${dump(chunk)}\n\n" +
-                "Prüfe streng: Fehlt eine Funktion des Moduls? Gibt es Compile-Fehler, fehlende Importe, Dateien oder " +
-                "Ressourcen, falsche Manifest-Einträge, Platzhalter/TODOs oder tatsächlich abgeschnittene Dateien " +
+                "Prüfe streng: Ist jede Anforderung des Moduls vollständig umgesetzt? Gibt es Compile-Fehler, fehlende " +
+                "Importe, Dateien oder Ressourcen, Namen oder Aufrufe, die nicht zum Symbolindex passen, falsche " +
+                "Manifest-Einträge, Platzhalter/TODOs oder tatsächlich abgeschnittene Dateien " +
                 "(Hinweis: Eine Anzeige mit dem Vermerk „gekürzt“ ist nur verkürzt dargestellt, die Datei ist vollständig)? " +
-                "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles korrekt ist."
+                (if (covered != null) "Nenne außerdem in „umgesetzt“ die IDs der Anforderungen, die in DIESEN Dateien " +
+                    "tatsächlich vollständig umgesetzt sind (nur sichere). " else "") +
+                "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]" +
+                (if (covered != null) ",\"umgesetzt\":[\"A1\"]" else "") +
+                "} – leeres Array bei „probleme“, wenn alles korrekt ist."
             val obj = if (byGemini) geminiJson(q) else chefJson(q)
             val arr = obj.optJSONArray("probleme") ?: JSONArray()
             for (k in 0 until arr.length()) out.put(arr.getJSONObject(k))
+            if (covered != null) {
+                val u = obj.optJSONArray("umgesetzt")
+                if (u != null) for (k in 0 until u.length()) covered.add(u.optString(k))
+            }
         }
         return out
     }
 
-    /** Endkontrolle: Gemini geht den gesamten fertigen Code in Häppchen durch, der Arbeiter korrigiert. */
+    /** Endkontrolle: Gemini geht den gesamten fertigen Code durch und gleicht jede Anforderung ab, der Arbeiter korrigiert. */
     private suspend fun endControl(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
         if (!s.endControl) return finalCheck(plan, files)
         Progress.phase = "Endkontrolle durch Gemini"
-        log("Gemini macht die Endkontrolle des gesamten Codes …")
+        log("Gemini macht die Endkontrolle des gesamten Codes und gleicht jede Anforderung ab …")
+        val reqs = plan.optJSONArray("anforderungen") ?: JSONArray()
         val m = JSONObject().put("name", "Gesamtprojekt (Endkontrolle)").put("ziel", plan.optString("kurzfassung").take(400))
-        val probs = review(plan, m, files, files, byGemini = true)
+        val covered = mutableSetOf<String>()
+        val probs = review(plan, m, files, files, byGemini = true, covered = if (reqs.length() > 0) covered else null)
+        if (reqs.length() > 0) {
+            val sb = StringBuilder()
+            var okCount = 0
+            for (i in 0 until reqs.length()) {
+                val o = reqs.getJSONObject(i)
+                if (o.optString("id") in covered) okCount++ else sb.append("- ${o.optString("id")}: ${o.optString("text")}\n")
+            }
+            Progress.reqDone = okCount
+            log("Anforderungen: $okCount von ${reqs.length()} nachweislich umgesetzt.")
+            if (okCount < reqs.length()) {
+                val q2 = "Diese Anforderungen wurden im Code nicht oder nicht vollständig gefunden:\n$sb\n" +
+                    "Alle Dateien:\n${files.joinToString("\n") { "- ${it.path}" }.take(10000)}\n\n" +
+                    "Namen im Projekt:\n${Symbols.build(files, 12_000)}\n\n" +
+                    "Bestimme je Anforderung die Datei, in der sie umgesetzt oder ergänzt werden muss (auch neue Dateien), " +
+                    "und beschreibe genau, was zu tun ist. Ist eine Anforderung in Wahrheit schon vollständig umgesetzt, " +
+                    "lasse sie weg. JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]}"
+                val extra = geminiJson(q2).optJSONArray("probleme") ?: JSONArray()
+                for (k in 0 until extra.length()) probs.put(extra.getJSONObject(k))
+            }
+        }
         if (probs.length() == 0) {
             log("Gemini: Endkontrolle ohne Beanstandung.")
             return emptyList()
@@ -547,6 +779,66 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return files.filter { it.path in changedAll }
     }
 
+    /** Web-App unsichtbar laden und die Konsolenfehler automatisch beheben lassen (bis zu drei Runden). */
+    private suspend fun selfTestWeb(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
+        if (plan.optString("tech") != "web") return emptyList()
+        val changedAll = mutableSetOf<String>()
+        for (round in 1..3) {
+            Progress.phase = "Selbsttest der Web-App"
+            Progress.detail = "Die Seite wird unsichtbar geladen (Runde $round)"
+            h.gate()
+            val errs = h.selfTest()
+            if (errs.isEmpty()) {
+                log("Selbsttest: keine Fehler in der Konsole.")
+                break
+            }
+            log("Selbsttest: ${errs.size} Fehler – ${errs.first().take(140)}")
+            for (e in errs.take(8)) log("  $e")
+            if (round == 3) {
+                for (e in errs.take(10)) addOpen("(Selbsttest)", e.take(300), "test")
+                break
+            }
+            val names = BuildErrors.fileNames(errs)
+            val rel = files.filter { it.path.substringAfterLast('/') in names || it.path.endsWith("index.html") }
+            val q = "Beim Start der Web-App treten diese Konsolenfehler auf:\n${errs.take(15).joinToString("\n")}\n\n" +
+                "Betroffene Dateien:\n${dump(rel)}\n\nNamen im Projekt:\n${Symbols.build(files, 10_000)}\n\n" +
+                "Bestimme die Ursachen und nenne je Datei, was geändert werden muss. " +
+                "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]}"
+            val probs = chefJson(q).optJSONArray("probleme") ?: JSONArray()
+            if (probs.length() == 0) break
+            val ch = applyProblems(files, probs, plan)
+            changedAll.addAll(ch)
+            save(files.filter { it.path in ch }, plan)
+        }
+        return files.filter { it.path in changedAll }
+    }
+
+    /** Arbeitet am Ende die Mängelliste in mehreren Runden ab; was bleibt, wird als offener Punkt gemeldet. */
+    private suspend fun nachbessern(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
+        val changedAll = mutableSetOf<String>()
+        for (round in 1..3) {
+            val probs = JSONArray()
+            for (m in offen.filter { it.art == "validator" }) {
+                probs.put(JSONObject().put("pfad", m.path).put("problem", m.problem).put("loesung", "Datei vollständig und korrekt schreiben."))
+            }
+            val refs = Refs.check(files)
+            for (i in 0 until refs.length()) probs.put(refs.getJSONObject(i))
+            if (probs.length() == 0) break
+            Progress.phase = "Nachbesserung"
+            Progress.detail = "Mängelliste, Runde $round: ${probs.length()} Punkt(e)"
+            log("Nachbesserung, Runde $round: ${probs.length()} offene(r) Punkt(e).")
+            offen.removeAll { it.art == "validator" }
+            syncOpen()
+            changedAll.addAll(applyProblems(files, probs, plan))
+        }
+        val left = Refs.check(files)
+        for (i in 0 until left.length()) {
+            val o = left.getJSONObject(i)
+            addOpen(o.optString("pfad"), o.optString("problem"), "ref")
+        }
+        return files.filter { it.path in changedAll }
+    }
+
     private suspend fun finalCheck(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
         val key = files.filter {
             it.path.endsWith("build.gradle.kts") || it.path.endsWith("build.gradle") ||
@@ -562,22 +854,12 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]} – leeres Array, wenn alles passt."
         val probs = chefJson(q).optJSONArray("probleme") ?: JSONArray()
         if (probs.length() == 0) {
-            log("Gemini: alles passt zusammen.")
+            log("Chef: alles passt zusammen.")
             return emptyList()
         }
-        log("Gemini fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
+        log("Der Chef fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
         val changed = applyProblems(files, probs, plan)
         return files.filter { it.path in changed }
-    }
-
-    private fun relevant(files: List<PFile>, buildLog: String): List<PFile> {
-        val names = Regex("""[\w./\\-]+\.(?:kt|java|xml|kts|gradle|dart|json|yaml|yml)""")
-            .findAll(buildLog).map { it.value.replace('\\', '/').substringAfterLast('/') }.toSet()
-        val hit = files.filter {
-            it.path.substringAfterLast('/') in names ||
-                it.path.endsWith("build.gradle.kts") || it.path.endsWith("AndroidManifest.xml")
-        }
-        return if (hit.isEmpty()) files.take(10) else hit
     }
 
     private suspend fun applyProblems(files: MutableList<PFile>, probs: JSONArray, plan: JSONObject): Set<String> {
@@ -592,18 +874,28 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             log("Nemotron korrigiert $p")
             val existing = files.find { it.path == p }
             val user = "Stack: ${plan.optString("stack")}\nKurzfassung: ${plan.optString("kurzfassung").take(1500)}\n" +
+                "Projektrahmen:\n${plan.optString("rahmen")}\n" +
+                "Schnittstellen-Vertrag:\n${plan.optString("vertrag").take(4000)}\n" +
+                "Namen im Projekt:\n${Symbols.build(files, 6000)}\n" +
                 "Alle Dateien: ${files.joinToString { it.path }.take(6000)}\n\n" +
                 "Aktuelle Datei $p:\n${existing?.content ?: "(Datei existiert noch nicht)"}\n\n" +
                 "Behebe diese Probleme und gib die komplette korrigierte Datei aus:\n${issues.joinToString("\n")}"
             var fixed = ""
             var hint = ""
+            var lastProb = ""
             for (attempt in 0..2) {
                 val r = nvChatFull(coder, user + hint)
                 fixed = stripFence(r.text)
-                val prob = Validator.check(p, fixed, r.truncated) ?: break
+                val prob = Validator.check(p, fixed, r.truncated)
+                if (prob == null) {
+                    lastProb = ""
+                    break
+                }
+                lastProb = prob
                 log("Qualitätskontrolle: $p – $prob (Versuch ${attempt + 1} von 3)")
                 hint = "\n\nACHTUNG: Deine letzte Fassung war fehlerhaft: $prob. Schreibe die Datei NEU, vollständig und bis zum Ende, unter etwa 200 Zeilen."
             }
+            if (lastProb.isNotEmpty()) addOpen(p, lastProb, "validator")
             if (existing != null) existing.content = fixed else files.add(PFile(p, fixed))
             changed.add(p)
         }

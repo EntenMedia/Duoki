@@ -137,6 +137,7 @@ fun ProjectList(vm: MainViewModel) {
     var name by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
     var showRepos by remember { mutableStateOf(false) }
+    var techChoice by remember { mutableStateOf("web") }
     if (showRepos) {
         AlertDialog(
             onDismissRequest = { showRepos = false },
@@ -171,8 +172,21 @@ fun ProjectList(vm: MainViewModel) {
                         label = { Text("Projektname") }, singleLine = true)
                     OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), minLines = 5,
                         label = { Text("Was soll die App können? Bitte jede Funktion genau beschreiben") })
+                    Text("Technik", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (techChoice == "web") {
+                            Button(onClick = {}) { Text("Web (mit Vorschau)") }
+                        } else {
+                            OutlinedButton(onClick = { techChoice = "web" }) { Text("Web (mit Vorschau)") }
+                        }
+                        if (techChoice == "kotlin") {
+                            Button(onClick = {}) { Text("Kotlin (nativ)") }
+                        } else {
+                            OutlinedButton(onClick = { techChoice = "kotlin" }) { Text("Kotlin (nativ)") }
+                        }
+                    }
                     Button(
-                        onClick = { vm.createProject(name, text); name = ""; text = "" },
+                        onClick = { vm.createProject(name, text, techChoice); name = ""; text = "" },
                         enabled = name.isNotBlank() && text.isNotBlank()
                     ) { Text("Projekt anlegen") }
                 }
@@ -241,6 +255,10 @@ fun ProjectDetail(vm: MainViewModel, name: String) {
                 if (vm.previewTarget() != null) {
                     Button(onClick = { showPreview = true }, modifier = Modifier.fillMaxWidth()) {
                         Text("Vorschau öffnen und testen")
+                    }
+                } else {
+                    OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
+                        Text("Vorschau: ${vm.previewHint()}")
                     }
                 }
                 OutlinedButton(onClick = vm::checkProject, enabled = !vm.busy && vm.files.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
@@ -590,6 +608,7 @@ fun ProgressScreen() {
                 Text("Laufzeit: ${(now - Progress.startedAt) / 60000} Min.", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            ProgressExtras()
         }
     }
 }
@@ -654,6 +673,28 @@ fun PreviewDialog(dir: File, start: String, onClose: () -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+
+@Composable
+fun ProgressExtras() {
+    if (Progress.reqTotal > 0 && Progress.reqDone > 0) {
+        Text("Anforderungen: ${Progress.reqDone} von ${Progress.reqTotal} nachweislich umgesetzt")
+    } else if (Progress.reqTotal > 0) {
+        Text("Anforderungen erfasst: ${Progress.reqTotal} (Abgleich in der Endkontrolle)")
+    }
+    if (Progress.buildErrors.isNotEmpty()) {
+        Text("Fehler im Build", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
+        for (e in Progress.buildErrors.take(12)) {
+            Text(e, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        }
+    }
+    if (Progress.openItems.isNotEmpty()) {
+        Text("Offene Punkte (${Progress.openItems.size})", style = MaterialTheme.typography.titleSmall)
+        for (o in Progress.openItems) {
+            Text("• $o", fontSize = 12.sp)
         }
     }
 }

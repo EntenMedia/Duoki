@@ -4,6 +4,13 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +19,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,6 +61,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf("")
         private set
     var problems by mutableStateOf(0)
+        private set
+    var tech by mutableStateOf("")
         private set
     var repos by mutableStateOf<List<String>>(emptyList())
         private set
@@ -200,7 +210,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- Projekte ----------
 
-    fun createProject(rawName: String, text: String) {
+    fun createProject(rawName: String, text: String, techChoice: String) {
         val name = rawName.trim().replace(Regex("[^A-Za-z0-9_-]"), "-").trim('-')
         if (name.isBlank() || text.isBlank()) return
         if (name in projects) {
@@ -208,6 +218,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         store.create(name, text.trim())
+        val m0 = store.meta(name)
+        m0.put("tech", if (techChoice == "kotlin") "kotlin" else "web")
+        store.saveMeta(name, m0)
         projects = store.list()
         open(name)
     }
@@ -217,6 +230,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val m = withContext(Dispatchers.IO) { store.meta(name) }
             prompt = m.optString("prompt")
+            tech = m.optString("tech")
             refreshInfo(m)
             reloadFiles(name)
         }
@@ -256,6 +270,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun hooks(name: String) = AgentHooks(
         log = { t -> addLog(t) },
         gate = { gate() },
+        selfTest = { webSelfTest(name) },
         save = { fs, plan ->
             val m = withContext(Dispatchers.IO) {
                 store.writeAll(name, fs, replace = false)
@@ -287,7 +302,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 saved = m.optJSONObject("plan")
                 existing = withContext(Dispatchers.IO) { store.readAll(name) }
             }
-            val result = Agent(settings, hooks(name)).generate(m.optString("prompt"), saved, existing)
+            val techNow = m.optString("tech").ifBlank { "web" }
+            val result = Agent(settings, hooks(name)).generate(m.optString("prompt"), saved, existing, techNow, name)
             reloadFiles(name)
             addLog("${result.files.size} Dateien. Nächster Schritt: „APK auf GitHub bauen“.")
         }
@@ -377,15 +393,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Ordner und Startseite für die Vorschau, falls das Projekt eine index.html enthält (Web-Technik). */
-    fun previewTarget(): Pair<File, String>? {
-        val name = current ?: return null
-        val idx = files.filter {
+    private fun previewTargetOf(name: String, list: List<PFile>): Pair<File, String>? {
+        val idx = list.filter {
             it.path.endsWith("index.html") && !it.path.startsWith("android/") && !it.path.contains("node_modules")
         }.minByOrNull { it.path.length } ?: return null
         val rel = idx.path
         val parent = if (rel.contains('/')) File(store.path(name), rel.substringBeforeLast('/')) else store.path(name)
         return Pair(parent, "index.html")
+    }
+
+    /** Ordner und Startseite für die Vorschau, falls das Projekt eine index.html enthält (Web-Technik). */
+    fun previewTarget(): Pair<File, String>? {
+        val name = current ?: return null
+        return previewTargetOf(name, files)
+    }
+
+    fun previewHint(): String = when {
+        tech == "kotlin" -> "Kotlin-Projekt, keine Vorschau möglich"
+        files.isEmpty() -> "noch keine Dateien – erst „Mit KI bauen“"
+        else -> "noch keine index.html vorhanden"
+    }
+
+    /** Lädt die Web-App unsichtbar und liefert die Konsolenfehler (für den Selbsttest). */
+    private suspend fun webSelfTest(name: String): List<String> {
+        val list = withContext(Dispatchers.IO) { store.readAll(name) }
+        val target = previewTargetOf(name, list) ?: return listOf("ERROR: Keine index.html im Projekt gefunden")
+        val ctx = getApplication<Application>()
+        val errors = mutableListOf<String>()
+        val web = WebView(ctx)
+        try {
+            web.settings.javaScriptEnabled = true
+            web.settings.domStorageEnabled = true
+            val loader = WebViewAssetLoader.Builder()
+                .addPathHandler("/", WebViewAssetLoader.InternalStoragePathHandler(ctx, target.first))
+                .build()
+            web.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val u = request?.url ?: return null
+                    return loader.shouldInterceptRequest(u)
+                }
+
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    val u = request?.url
+                    if (u != null && u.host == "appassets.androidplatform.net" && !u.path.orEmpty().endsWith("favicon.ico")) {
+                        errors.add("ERROR: Ladefehler $u – ${error?.description}")
+                    }
+                }
+            }
+            web.webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(m: ConsoleMessage?): Boolean {
+                    if (m != null && m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        errors.add("ERROR: ${m.message()} (${(m.sourceId() ?: "").substringAfterLast('/')}:${m.lineNumber()})")
+                    }
+                    return true
+                }
+            }
+            web.loadUrl("https://appassets.androidplatform.net/${target.second}")
+            delay(6000)
+        } finally {
+            web.destroy()
+        }
+        return errors.distinct()
     }
 
     // ---------- GitHub ----------
@@ -446,6 +514,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun buildApk() {
         val name = current ?: return
         run("APK auf GitHub bauen") {
+            val history = mutableListOf<String>()
+            val attempts = HashMap<String, Int>()
             var round = 0
             while (true) {
                 round++
@@ -468,13 +538,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     install(apk)
                     break
                 }
-                addLog("Build fehlgeschlagen.")
-                if (round >= 4) throw IOException("Build nach 4 Versuchen nicht erfolgreich – siehe Protokoll.")
-                val buildLog = gh.failedLog(repo, result.getLong("id"))
-                addLog("Gemini analysiert den Fehler, Nemotron korrigiert …")
+                addLog("Build fehlgeschlagen (Runde $round).")
+                Progress.phase = "Fehler im Build analysieren (Runde $round)"
+                val raw = gh.fullFailedLog(repo, result.getLong("id"))
+                var errors = BuildErrors.extract(raw)
+                if (errors.isEmpty()) errors = listOf(raw.takeLast(3000))
+                Progress.buildErrors.clear()
+                for (e in errors.take(20)) Progress.buildErrors.add(e.take(300))
+                addLog("Fehler im Build (${errors.size} Zeilen):")
+                for (e in errors.take(15)) addLog("  $e")
+                Progress.detail = errors.first().take(200)
+                if (round >= 8) {
+                    throw IOException("Der Build ist nach 8 Versuchen nicht erfolgreich. Die Fehlerzeilen stehen im Protokoll und auf der Seite „Fortschritt“.")
+                }
                 val plan = store.meta(name).optJSONObject("plan") ?: JSONObject()
-                val fixed = Agent(settings, hooks(name)).fixFromBuildLog(
-                    withContext(Dispatchers.IO) { store.readAll(name) }, buildLog, plan
+                val fixed = Agent(settings, hooks(name)).fixBuild(
+                    withContext(Dispatchers.IO) { store.readAll(name) }, errors, history, attempts, plan
                 )
                 withContext(Dispatchers.IO) { store.writeAll(name, fixed, replace = false) }
                 reloadFiles(name)

@@ -101,6 +101,21 @@ object Validator {
                 i += 2
                 continue
             }
+            if ((q == '"' || q == '`') && c == '$' && i + 1 < src.length && src[i + 1] == '{') {
+                var depth = 1
+                i += 2
+                while (i < src.length && depth > 0) {
+                    val d = src[i]
+                    if (d == '"') {
+                        i = skipString(src, i, '"')
+                        continue
+                    }
+                    if (d == '{') depth++
+                    if (d == '}') depth--
+                    i++
+                }
+                continue
+            }
             if (c == q) return i + 1
             if (c == '\n' && q != '`') return i
             i++
