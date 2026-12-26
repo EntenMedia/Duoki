@@ -47,8 +47,6 @@ class AgentHooks(
 class Agent(private val s: Prefs, private val h: AgentHooks) {
     private val nv = Nemotron(s) { t -> h.log(t) }
     private val gm = Gemini(s)
-    private val orouter = OpenRouter(s)
-    private var warnedNoKey = false
     private var warnedGemini = false
 
     init {
@@ -65,7 +63,9 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         "Die App muss auf Handy, Tablet und Android TV laufen (TV: Leanback-Launcher, Fokus-Bedienung per Fernbedienung). " +
         "Bei Web-Technik (Capacitor): alle Web-Dateien liegen in www/ (index.html als Einstieg), nur HTML, CSS und " +
         "JavaScript ohne Build-Werkzeuge, Tailwind CSS über das Script https://cdn.tailwindcss.com, Stil wie shadcn/ui, " +
-        "relative Pfade, keine Module von fremden Servern außer Tailwind."
+        "relative Pfade, keine Module von fremden Servern außer Tailwind. " +
+        "Halte jede Datei kompakt (höchstens etwa 200 Zeilen) und schreibe sie immer bis zum Ende. Platzhalter wie " +
+        "TODO, „...“ oder „Rest wie oben“ sind verboten; leere Dateien ebenfalls."
 
     private fun log(t: String) = h.log(t)
 
@@ -79,6 +79,11 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private suspend fun nvChat(system: String, user: String): String {
         h.gate()
         return nv.chat(system, user)
+    }
+
+    private suspend fun nvChatFull(system: String, user: String): ChatResult {
+        h.gate()
+        return nv.chatFull(system, user)
     }
 
     private suspend fun gmAsk(user: String): String {
@@ -116,35 +121,16 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     }
 
     /**
-     * Anfrage an die Chef-KI (Standard: INTELLECT-4 über OpenRouter). Fällt sie aus oder liefert kein gültiges
-     * JSON, übernimmt Gemini diese eine Aufgabe.
+     * Anfrage an die Chef-KI (Gemini oder ein NVIDIA-Modell, einstellbar). Liefert der NVIDIA-Chef kein gültiges
+     * JSON, übernimmt Gemini diese eine Aufgabe; ist Gemini am Limit, übernimmt Nemotron.
      */
     private suspend fun chefJson(user: String): JSONObject {
         h.gate()
-        when (s.chefMode) {
-            "gemini" -> return geminiJson(user)
-            "nvidia" -> {
-                try {
-                    return extractJson(nvChat(supervisor, user))
-                } catch (e: JSONException) {
-                    log("Der NVIDIA-Chef lieferte kein gültiges JSON – Gemini übernimmt diese Aufgabe.")
-                }
-            }
-            else -> {
-                if (s.orKey.isBlank()) {
-                    if (!warnedNoKey) {
-                        warnedNoKey = true
-                        log("Kein OpenRouter-Schlüssel eingetragen – Gemini ist Chef.")
-                    }
-                } else {
-                    try {
-                        return extractJson(orouter.ask(supervisor, user))
-                    } catch (e: JSONException) {
-                        log("INTELLECT-4 lieferte kein gültiges JSON – Gemini übernimmt diese Aufgabe.")
-                    } catch (e: IOException) {
-                        log("INTELLECT-4 nicht erreichbar (${e.message?.take(90)}) – Gemini übernimmt diese Aufgabe.")
-                    }
-                }
+        if (s.chefMode == "nvidia") {
+            try {
+                return extractJson(nvChat(supervisor, user))
+            } catch (e: JSONException) {
+                log("Der NVIDIA-Chef lieferte kein gültiges JSON – Gemini übernimmt diese Aufgabe.")
             }
         }
         return geminiJson(user)
@@ -175,7 +161,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             log("Modul ${i + 1}/${modules.length()}: $name")
             Progress.phase = "Modul ${i + 1} von ${modules.length()}: $name"
             Progress.detail = "Dateiliste wird geplant"
-            val mine = buildModule(prompt, plan, m, files)
+            val mine = buildModule(prompt, plan, m, files, i == 0)
             for (f in mine) {
                 files.removeAll { it.path == f.path }
                 files.add(f)
@@ -190,6 +176,10 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         Progress.phase = "Abschlussprüfung"
         Progress.detail = "Gemini prüft, ob alle Module zusammenpassen"
 
+        Progress.phase = "Verweisprüfung"
+        Progress.detail = "Prüft ohne KI, ob alle verwendeten Dateien und Ressourcen vorhanden und nicht leer sind"
+        val refChanged = refCheck(plan, files)
+        if (refChanged.isNotEmpty()) save(refChanged, plan)
         val changed = endControl(plan, files)
         if (changed.isNotEmpty()) save(changed, plan)
 
@@ -287,7 +277,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                     "immer das Grundgerüst; bei Capacitor: package.json (Abhängigkeiten @capacitor/core und " +
                     "@capacitor/android in Version ^6.2.0, @capacitor/cli ^6.2.0 als devDependency), capacitor.config.json " +
                     "(appId, appName, webDir \"www\") und www/index.html; bei Kotlin: Gradle-Dateien, Manifest, " +
-                    "Ressourcen, Theme. Pro Modul nur Name und ein Satz Ziel; keine Dateien aufzählen.\n" +
+                    "Ressourcen, Theme. Pro Modul nur Name und ein Satz Ziel; keine Dateien aufzählen. Halte die Module klein, damit später jede Datei unter etwa 200 Zeilen bleibt.\n" +
                     "JSON: {\"stack\":\"...\",\"grund\":\"...\",\"module\":[{\"name\":\"...\",\"ziel\":\"...\"}]}"
             )
         )
@@ -306,14 +296,15 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return false
     }
 
-    private suspend fun buildModule(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<PFile> {
+    private suspend fun buildModule(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>, first: Boolean): List<PFile> {
         val name = m.optString("name")
         val list = stepList(prompt, plan, m, all)
         val mine = mutableListOf<PFile>()
         Progress.filesTotal = list.size
         Progress.filesDone = 0
-        val parallel = s.nvParallel.coerceIn(1, 4)
-        if (parallel > 1) log("Nemotron schreibt bis zu $parallel Dateien gleichzeitig.")
+        val parallel = if (first) 1 else s.nvParallel.coerceIn(1, 4)
+        if (first) log("Das Grundgerüst wird Datei für Datei nacheinander geschrieben.")
+        else if (parallel > 1) log("Nemotron schreibt bis zu $parallel Dateien gleichzeitig.")
         val siblings = list.joinToString("\n") { "- ${it.first}: ${it.second}" }
         val results = arrayOfNulls<PFile>(list.size)
         val sem = Semaphore(parallel)
@@ -342,7 +333,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                             Progress.detail = "Datei $started von ${list.size}: $path"
                             all + results.filterNotNull()
                         }
-                        val f = PFile(path, writeFile(prompt, plan, m, ctxFiles, path, pz.second, siblings))
+                        val f = PFile(path, writeValidated(prompt, plan, m, ctxFiles, path, pz.second, siblings))
                         lock.withLock {
                             results[i] = f
                             doneCount++
@@ -356,7 +347,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         }
         mine.addAll(results.filterNotNull())
         var toCheck: List<PFile> = mine
-        for (round in 1..2) {
+        for (round in 1..3) {
             log("Gemini prüft Modul „$name“ (Runde $round) …")
             Progress.detail = "Gemini prüft das Modul (Runde $round)"
             val probs = review(plan, m, toCheck, all + mine)
@@ -411,7 +402,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "Liste ALLE Dateien auf, die für das Modul „${m.optString("name")}“ (${m.optString("ziel")}) neu erstellt " +
             "werden müssen, damit es vollständig funktioniert und mit den anderen Modulen zusammenpasst. Keine " +
             "Binärdateien, keine bereits vorhandenen Dateien. Bei Capacitor keinen android/-Ordner und keine " +
-            "Workflow-Datei anlegen (beides entsteht automatisch im Build). " +
+            "Workflow-Datei anlegen (beides entsteht automatisch im Build). Plane die Dateien so, dass jede höchstens " +
+            "etwa 200 Zeilen lang wird; teile größere Bereiche in mehrere Dateien. " +
             "Nur JSON: {\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\"}]}"
         var lastErr = ""
         for (attempt in 1..2) {
@@ -435,8 +427,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
 
     private suspend fun writeFile(
         prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, path: String, purpose: String,
-        siblings: String
-    ): String {
+        siblings: String, hint: String
+    ): Pair<String, Boolean> {
         val ctx = buildString {
             var total = 0
             for (f in done) {
@@ -453,23 +445,44 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "Alle geplanten Dateien dieses Moduls (einige werden gleichzeitig geschrieben; verwende exakt diese Namen " +
             "und Pfade für Verweise):\n$siblings\n\n" +
             "Bereits geschriebene Dateien:\n$ctx\n" +
-            "Schreibe jetzt vollständig die Datei: $path\nZweck: $purpose"
-        return stripFence(nvChat(coder, user))
+            "Schreibe jetzt vollständig die Datei: $path\nZweck: $purpose" +
+            (if (hint.isNotBlank()) "\n\n$hint" else "")
+        val r = nvChatFull(coder, user)
+        return Pair(stripFence(r.text), r.truncated)
+    }
+
+    /** Schreibt eine Datei und prüft sie sofort; fehlerhafte Dateien werden bis zu zweimal neu geschrieben. */
+    private suspend fun writeValidated(
+        prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, path: String, purpose: String,
+        siblings: String
+    ): String {
+        var hint = ""
+        var last = ""
+        for (attempt in 0..2) {
+            val r = writeFile(prompt, plan, m, done, path, purpose, siblings, hint)
+            last = r.first
+            val problem = Validator.check(path, last, r.second) ?: return last
+            log("Qualitätskontrolle: $path – $problem (Versuch ${attempt + 1} von 3)")
+            hint = "ACHTUNG: Deine letzte Fassung war fehlerhaft: $problem. Schreibe die Datei jetzt NEU, vollständig und " +
+                "bis zum Ende. Halte sie unter etwa 200 Zeilen und schreibe nur das Nötige."
+        }
+        log("Warnung: $path bleibt auffällig – die Prüfung durch den Chef kümmert sich darum.")
+        return last
     }
 
     // ---------- Prüfung in kleinen Häppchen ----------
 
     private fun dump(files: List<PFile>): String =
         files.joinToString("\n") {
-            "=== ${it.path} ===\n" + (if (it.content.length > 12000) it.content.take(12000) + "\n[... Anzeige gekürzt, die Datei ist vollständig ...]" else it.content)
-        }.take(60_000)
+            "=== ${it.path} ===\n" + (if (it.content.length > 40000) it.content.take(40000) + "\n[... Anzeige gekürzt, die Datei ist vollständig ...]" else it.content)
+        }.take(120_000)
 
     private fun chunks(files: List<PFile>, limit: Int): List<List<PFile>> {
         val out = mutableListOf<List<PFile>>()
         var cur = mutableListOf<PFile>()
         var size = 0
         for (f in files) {
-            val n = minOf(f.content.length, 12000)
+            val n = minOf(f.content.length, 40000)
             if (size + n > limit && cur.isNotEmpty()) {
                 out.add(cur)
                 cur = mutableListOf()
@@ -522,6 +535,18 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return files.filter { it.path in changed }
     }
 
+    /** Verweise ohne KI prüfen; fehlende oder leere Dateien werden von Nemotron nachgeschrieben. */
+    private suspend fun refCheck(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
+        val changedAll = mutableSetOf<String>()
+        for (round in 1..2) {
+            val arr = Refs.check(files)
+            if (arr.length() == 0) break
+            log("Verweisprüfung: ${arr.length()} fehlende oder leere Datei(en) werden nachgeschrieben.")
+            changedAll.addAll(applyProblems(files, arr, plan))
+        }
+        return files.filter { it.path in changedAll }
+    }
+
     private suspend fun finalCheck(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
         val key = files.filter {
             it.path.endsWith("build.gradle.kts") || it.path.endsWith("build.gradle") ||
@@ -570,7 +595,15 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 "Alle Dateien: ${files.joinToString { it.path }.take(6000)}\n\n" +
                 "Aktuelle Datei $p:\n${existing?.content ?: "(Datei existiert noch nicht)"}\n\n" +
                 "Behebe diese Probleme und gib die komplette korrigierte Datei aus:\n${issues.joinToString("\n")}"
-            val fixed = stripFence(nvChat(coder, user))
+            var fixed = ""
+            var hint = ""
+            for (attempt in 0..2) {
+                val r = nvChatFull(coder, user + hint)
+                fixed = stripFence(r.text)
+                val prob = Validator.check(p, fixed, r.truncated) ?: break
+                log("Qualitätskontrolle: $p – $prob (Versuch ${attempt + 1} von 3)")
+                hint = "\n\nACHTUNG: Deine letzte Fassung war fehlerhaft: $prob. Schreibe die Datei NEU, vollständig und bis zum Ende, unter etwa 200 Zeilen."
+            }
             if (existing != null) existing.content = fixed else files.add(PFile(p, fixed))
             changed.add(p)
         }

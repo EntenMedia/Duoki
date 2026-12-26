@@ -357,11 +357,10 @@ fun SettingsScreen(vm: MainViewModel) {
     var nvKey by remember { mutableStateOf(s.nvidiaKey) }
     var nvModel by remember { mutableStateOf(s.nvidiaModel) }
     var nvAuto by remember { mutableStateOf(s.nvAuto) }
+    var nvOthers by remember { mutableStateOf(s.nvAllowOthers) }
     var modelMenu by remember { mutableStateOf(false) }
     var rpm by remember { mutableStateOf(s.rpm.toString()) }
     var nvPar by remember { mutableStateOf(s.nvParallel.toString()) }
-    var orKey by remember { mutableStateOf(s.orKey) }
-    var orModel by remember { mutableStateOf(s.orModel) }
     var chefMode by remember { mutableStateOf(s.chefMode) }
     var chefMenu by remember { mutableStateOf(false) }
     var endCtl by remember { mutableStateOf(s.endControl) }
@@ -377,9 +376,8 @@ fun SettingsScreen(vm: MainViewModel) {
         s.nvidiaKey = nvKey; s.nvidiaModel = nvModel
         s.rpm = rpm.toIntOrNull() ?: 38
         s.nvAuto = nvAuto
+        s.nvAllowOthers = nvOthers
         s.nvParallel = nvPar.toIntOrNull() ?: 2
-        s.orKey = orKey
-        s.orModel = orModel
         s.chefMode = chefMode
         s.endControl = endCtl
         Catalog.sticky = null
@@ -427,6 +425,11 @@ fun SettingsScreen(vm: MainViewModel) {
             Spacer(Modifier.width(8.dp))
             Text("Bei Ausfall automatisch zum nächsten Modell wechseln")
         }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Switch(nvOthers, { nvOthers = it })
+            Spacer(Modifier.width(8.dp))
+            Text("Als Ersatz auch Fremdmodelle erlauben (MiniMax, Kimi, Qwen)")
+        }
         Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
         Field("Gleichzeitige Nemotron-Aufgaben (1 bis 4, Standard 2)", nvPar, { nvPar = it.filter(Char::isDigit) }, number = true)
 
@@ -435,14 +438,13 @@ fun SettingsScreen(vm: MainViewModel) {
             val chefLabel = when (chefMode) {
                 "gemini" -> "Gemini"
                 "nvidia" -> "NVIDIA-Modell (wie Arbeiter)"
-                else -> "INTELLECT-4 (OpenRouter)"
+                else -> "Gemini"
             }
             OutlinedButton(onClick = { chefMenu = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Chef: $chefLabel ▾")
             }
             DropdownMenu(expanded = chefMenu, onDismissRequest = { chefMenu = false }) {
                 listOf(
-                    "intellect" to "INTELLECT-4 (OpenRouter)",
                     "gemini" to "Gemini",
                     "nvidia" to "NVIDIA-Modell (wie Arbeiter)"
                 ).forEach { (k, label) ->
@@ -450,8 +452,6 @@ fun SettingsScreen(vm: MainViewModel) {
                 }
             }
         }
-        Field("OpenRouter-Schlüssel (openrouter.ai)", orKey, { orKey = it }, secret = true)
-        Field("OpenRouter-Modell-ID (kostenlos: …:free)", orModel, { orModel = it })
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Switch(endCtl, { endCtl = it })
             Spacer(Modifier.width(8.dp))
@@ -523,12 +523,6 @@ fun StatusBar(vm: MainViewModel) {
                     "NVIDIA: ${Health.nvidia.text} · $used von ${vm.settings.rpm} pro Min. · ${Catalog.active(vm.settings).substringAfterLast('/')}",
                     fontSize = 12.sp
                 )
-            }
-            if (vm.settings.chefMode == "intellect") {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Dot(Health.openrouter)
-                    Text("Chef INTELLECT-4: ${Health.openrouter.text}", fontSize = 12.sp)
-                }
             }
             val last = vm.log.lastOrNull()
             if (vm.busy && last != null) {

@@ -88,14 +88,17 @@ object Limits {
     val nv = RateLimiter(38)
     /** Gemini: bewusst sparsam, damit nichts überlastet wird. */
     val gm = RateLimiter(6)
-    /** Chef-KI über OpenRouter (kostenlose Modelle haben dort ein eigenes Limit). */
-    val cf = RateLimiter(12)
 }
 
 private fun stripThink(t: String) = t.replace(Regex("(?s)<think>.*?</think>"), "")
 
+class ChatResult(val text: String, val truncated: Boolean)
+
 class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
     suspend fun chat(system: String, user: String, maxTokens: Int = 12000): String =
+        chatFull(system, user, maxTokens).text
+
+    suspend fun chatFull(system: String, user: String, maxTokens: Int = 12000): ChatResult =
         withContext(Dispatchers.IO) {
             if (s.nvidiaKey.isBlank()) throw IOException("Kein NVIDIA-Schlüssel eingetragen")
             val chain = Catalog.chain(s)
@@ -130,8 +133,10 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                 val (code, text) = result
                 if (code == 200) {
                     Health.nvidia = Status(1, "online")
-                    val msg = JSONObject(text).getJSONArray("choices").getJSONObject(0).getJSONObject("message")
-                    return@withContext stripThink(if (msg.isNull("content")) "" else msg.getString("content"))
+                    val choice = JSONObject(text).getJSONArray("choices").getJSONObject(0)
+                    val msg = choice.getJSONObject("message")
+                    val cut = choice.optString("finish_reason") == "length"
+                    return@withContext ChatResult(stripThink(if (msg.isNull("content")) "" else msg.getString("content")), cut)
                 }
                 lastErr = "HTTP $code ($model): ${text.take(300)}"
                 Health.nvidia = statusForCode(code)
@@ -152,63 +157,6 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                 break
             }
             throw IOException("NVIDIA: $lastErr")
-        }
-}
-
-/** Chef-KI über OpenRouter (OpenAI-kompatibel), zum Beispiel INTELLECT-4. */
-class OpenRouter(private val s: Prefs) {
-    suspend fun ask(system: String, user: String, maxTokens: Int = 16000): String =
-        withContext(Dispatchers.IO) {
-            if (s.orKey.isBlank()) throw IOException("Kein OpenRouter-Schlüssel eingetragen")
-            var lastErr = "unbekannt"
-            for (attempt in 0..4) {
-                Limits.cf.acquire()
-                val body = JSONObject()
-                    .put("model", s.orModel)
-                    .put("temperature", 0.2)
-                    .put("max_tokens", maxTokens)
-                    .put(
-                        "messages", JSONArray()
-                            .put(JSONObject().put("role", "system").put("content", system))
-                            .put(JSONObject().put("role", "user").put("content", user))
-                    )
-                val req = Request.Builder()
-                    .url("https://openrouter.ai/api/v1/chat/completions")
-                    .header("Authorization", "Bearer ${s.orKey}")
-                    .header("HTTP-Referer", "https://github.com/EntenMedia")
-                    .header("X-Title", "DuoApp")
-                    .post(body.toString().toRequestBody(Http.JSON))
-                    .build()
-                val result = try {
-                    Http.client.newCall(req).awaitResult()
-                } catch (e: IOException) {
-                    lastErr = e.message ?: "Netzwerkfehler"
-                    Health.openrouter = Status(3, "Netzwerk/Zeitüberschreitung – wiederholt")
-                    delay(minOf(60_000L, 4_000L shl attempt))
-                    null
-                }
-                if (result == null) continue
-                val (code, text) = result
-                if (code == 200) {
-                    val choices = JSONObject(text).optJSONArray("choices")
-                    if (choices == null || choices.length() == 0) {
-                        lastErr = "leere Antwort: ${text.take(200)}"
-                        delay(3000L)
-                        continue
-                    }
-                    val msg = choices.getJSONObject(0).getJSONObject("message")
-                    Health.openrouter = Status(1, "online")
-                    return@withContext stripThink(if (msg.isNull("content")) "" else msg.getString("content"))
-                }
-                lastErr = "HTTP $code: ${text.take(300)}"
-                Health.openrouter = statusForCode(code)
-                if (code == 429 || code >= 500) {
-                    delay(minOf(60_000L, 5_000L shl attempt))
-                    continue
-                }
-                break
-            }
-            throw IOException("OpenRouter: $lastErr")
         }
 }
 
@@ -366,23 +314,3 @@ suspend fun pingNvidia(s: Prefs) {
     }
 }
 
-suspend fun pingOpenRouter(s: Prefs) {
-    withContext(Dispatchers.IO) {
-        if (s.chefMode != "intellect") {
-            Health.openrouter = Status(0, "nicht als Chef gewählt")
-            return@withContext
-        }
-        if (s.orKey.isBlank()) {
-            Health.openrouter = Status(0, "kein Schlüssel – Gemini ist Chef")
-            return@withContext
-        }
-        val req = Request.Builder()
-            .url("https://openrouter.ai/api/v1/key")
-            .header("Authorization", "Bearer ${s.orKey}").get().build()
-        Health.openrouter = try {
-            statusForCode(Http.call(req).first)
-        } catch (e: IOException) {
-            Status(3, "offline")
-        }
-    }
-}

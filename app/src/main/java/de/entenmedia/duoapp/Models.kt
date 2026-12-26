@@ -30,6 +30,7 @@ object Catalog {
         val out = mutableListOf(s.nvidiaModel)
         if (s.nvAuto) {
             for (p in PRESETS) {
+                if (!s.nvAllowOthers && !p.key.startsWith("nemotron")) continue
                 val id = resolve(p)
                 if (id != null && id !in out) out.add(id)
             }
