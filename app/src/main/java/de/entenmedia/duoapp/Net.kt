@@ -95,37 +95,54 @@ private fun stripThink(t: String) = t.replace(Regex("(?s)<think>.*?</think>"), "
 class ChatResult(val text: String, val truncated: Boolean)
 
 class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
-    suspend fun chat(system: String, user: String, maxTokens: Int = 12000): String =
-        chatFull(system, user, maxTokens).text
+    private val client = Http.client.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
 
-    suspend fun chatFull(system: String, user: String, maxTokens: Int = 12000): ChatResult =
+    suspend fun chat(system: String, user: String, maxTokens: Int = 16000, think: Boolean? = null): String =
+        chatFull(system, user, maxTokens, think).text
+
+    /**
+     * think: true = Denkphase an, false = aus, null = Standard des Modells. Die empfohlenen Werte von NVIDIA
+     * (temperature 1,0, top_p 0,95) werden gesendet. Lehnt der Zugang Zusatzparameter oder die Länge ab,
+     * wird ohne sie wiederholt.
+     */
+    suspend fun chatFull(system: String, user: String, maxTokens: Int = 16000, think: Boolean? = null): ChatResult =
         withContext(Dispatchers.IO) {
             if (s.nvidiaKey.isBlank()) throw IOException("Kein NVIDIA-Schlüssel eingetragen")
             val chain = Catalog.chain(s)
             var idx = chain.indexOf(Catalog.active(s)).coerceAtLeast(0)
             var lastErr = "unbekannt"
-            for (attempt in 0..9) {
+            var mt = maxTokens
+            var thinkNow = think
+            for (attempt in 0..11) {
                 Limits.nv.acquire()
                 val model = chain[idx]
                 val body = JSONObject()
                     .put("model", model)
-                    .put("temperature", 0.2)
-                    .put("max_tokens", maxTokens)
+                    .put("temperature", 1.0)
+                    .put("top_p", 0.95)
+                    .put("max_tokens", mt)
                     .put(
                         "messages", JSONArray()
                             .put(JSONObject().put("role", "system").put("content", system))
                             .put(JSONObject().put("role", "user").put("content", user))
                     )
+                if (thinkNow != null && !Catalog.noExtras) {
+                    body.put("chat_template_kwargs", JSONObject().put("enable_thinking", thinkNow))
+                }
                 val req = Request.Builder()
                     .url("https://integrate.api.nvidia.com/v1/chat/completions")
                     .header("Authorization", "Bearer ${s.nvidiaKey}")
                     .post(body.toString().toRequestBody(Http.JSON))
                     .build()
                 val result = try {
-                    Http.client.newCall(req).awaitResult()
+                    client.newCall(req).awaitResult()
                 } catch (e: IOException) {
                     lastErr = e.message ?: "Netzwerkfehler"
                     Health.nvidia = Status(3, "Netzwerk/Zeitüberschreitung – wiederholt")
+                    if (e is java.net.SocketTimeoutException && thinkNow == true) {
+                        thinkNow = false
+                        note("NVIDIA antwortet nicht – wiederhole mit kürzerer Denkphase.")
+                    }
                     delay(minOf(60_000L, 4_000L shl attempt))
                     null
                 }
@@ -140,6 +157,20 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                 }
                 lastErr = "HTTP $code ($model): ${text.take(300)}"
                 Health.nvidia = statusForCode(code)
+                if (code == 400 && thinkNow != null && !Catalog.noExtras &&
+                    (text.contains("chat_template", true) || text.contains("enable_thinking", true) ||
+                        text.contains("extra_forbidden", true) || text.contains("Extra inputs", true))
+                ) {
+                    Catalog.noExtras = true
+                    note("Der NVIDIA-Zugang kennt die Denk-Option nicht – es geht ohne sie weiter.")
+                    continue
+                }
+                if (code == 400 && mt > 8192 &&
+                    (text.contains("max_tokens", true) || text.contains("max_completion_tokens", true) || text.contains("context", true))
+                ) {
+                    mt = 8192
+                    continue
+                }
                 val unusable = code == 404 || (code == 400 && (
                     text.contains("DEGRADED", true) || text.contains("cannot be invoked", true) ||
                         text.contains("not found", true)))

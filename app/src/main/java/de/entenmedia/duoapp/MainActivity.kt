@@ -173,18 +173,7 @@ fun ProjectList(vm: MainViewModel) {
                     OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), minLines = 5,
                         label = { Text("Was soll die App können? Bitte jede Funktion genau beschreiben") })
                     Text("Technik", style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (techChoice == "web") {
-                            Button(onClick = {}) { Text("Web (mit Vorschau)") }
-                        } else {
-                            OutlinedButton(onClick = { techChoice = "web" }) { Text("Web (mit Vorschau)") }
-                        }
-                        if (techChoice == "kotlin") {
-                            Button(onClick = {}) { Text("Kotlin (nativ)") }
-                        } else {
-                            OutlinedButton(onClick = { techChoice = "kotlin" }) { Text("Kotlin (nativ)") }
-                        }
-                    }
+                    TechChoice(techChoice) { techChoice = it }
                     Button(
                         onClick = { vm.createProject(name, text, techChoice); name = ""; text = "" },
                         enabled = name.isNotBlank() && text.isNotBlank()
@@ -379,6 +368,10 @@ fun SettingsScreen(vm: MainViewModel) {
     var modelMenu by remember { mutableStateOf(false) }
     var rpm by remember { mutableStateOf(s.rpm.toString()) }
     var nvPar by remember { mutableStateOf(s.nvParallel.toString()) }
+    var thinkMode by remember { mutableStateOf(s.thinkMode) }
+    var thinkMenu by remember { mutableStateOf(false) }
+    var c7 by remember { mutableStateOf(s.c7Key) }
+    var srcField by remember { mutableStateOf("") }
     var chefMode by remember { mutableStateOf(s.chefMode) }
     var chefMenu by remember { mutableStateOf(false) }
     var endCtl by remember { mutableStateOf(s.endControl) }
@@ -396,6 +389,8 @@ fun SettingsScreen(vm: MainViewModel) {
         s.nvAuto = nvAuto
         s.nvAllowOthers = nvOthers
         s.nvParallel = nvPar.toIntOrNull() ?: 2
+        s.thinkMode = thinkMode
+        s.c7Key = c7
         s.chefMode = chefMode
         s.endControl = endCtl
         Catalog.sticky = null
@@ -450,6 +445,21 @@ fun SettingsScreen(vm: MainViewModel) {
         }
         Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
         Field("Gleichzeitige Nemotron-Aufgaben (1 bis 4, Standard 2)", nvPar, { nvPar = it.filter(Char::isDigit) }, number = true)
+        Box {
+            val thinkLabel = when (thinkMode) {
+                "off" -> "Aus"
+                "always" -> "Immer"
+                else -> "Nur bei Planung und Korrektur"
+            }
+            OutlinedButton(onClick = { thinkMenu = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Denkphase von Nemotron: $thinkLabel ▾")
+            }
+            DropdownMenu(expanded = thinkMenu, onDismissRequest = { thinkMenu = false }) {
+                listOf("off" to "Aus", "fix" to "Nur bei Planung und Korrektur", "always" to "Immer").forEach { (k, label) ->
+                    DropdownMenuItem(text = { Text(label) }, onClick = { thinkMode = k; thinkMenu = false })
+                }
+            }
+        }
 
         Text("Chef-KI (plant, verteilt, überwacht, prüft beim Bauen)", style = MaterialTheme.typography.titleMedium)
         Box {
@@ -482,6 +492,9 @@ fun SettingsScreen(vm: MainViewModel) {
         Field("Gemini-Modell", gmModel, { gmModel = it })
         Field("Gemini: Anfragen pro Minute (empfohlen 6, höchstens 15)", gmRpm, { gmRpm = it.filter(Char::isDigit) }, number = true)
 
+        Text("Aktuelle Dokumentation (Context7)", style = MaterialTheme.typography.titleMedium)
+        Field("Context7-Schlüssel (kostenlos auf context7.com)", c7, { c7 = it }, secret = true)
+
         Text("GitHub", style = MaterialTheme.typography.titleMedium)
         Field("Client-ID der GitHub-OAuth-App (Device Flow)", client, { client = it })
         Field("oder Token einfügen (Rechte: repo, workflow)", token, { token = it }, secret = true)
@@ -494,6 +507,50 @@ fun SettingsScreen(vm: MainViewModel) {
         else if (vm.hasToken) Text("Token gespeichert. Zum Prüfen auf „Mit GitHub anmelden“ tippen.")
         if (vm.status.isNotBlank()) Text(vm.status, color = MaterialTheme.colorScheme.primary)
         OutlinedButton(onClick = { save(); vm.githubLogin() }, enabled = !vm.busy) { Text("Mit GitHub anmelden") }
+
+        Text("Skills (Zusatzregeln für die KI)", style = MaterialTheme.typography.titleMedium)
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Switch(vm.ownSkillOn, { vm.setOwnSkill(it) })
+            Spacer(Modifier.width(8.dp))
+            Text("Coding-Qualität (eigener Skill von DuoApp)")
+        }
+        for (sk in vm.skills) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Switch(sk.enabled, { vm.toggleSkill(sk.id, it) })
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(sk.name, fontSize = 14.sp)
+                    Text(
+                        "${sk.source} · ${Skills.phaseLabels[sk.phase] ?: sk.phase} · Lizenz: ${sk.license}",
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = { vm.removeSkill(sk.id) }) { Text("Entfernen") }
+            }
+        }
+        OutlinedButton(onClick = { vm.installDefaultSkills() }, modifier = Modifier.fillMaxWidth()) {
+            Text("Standard-Skills laden / aktualisieren")
+        }
+        Text("Quelle durchsuchen und Skills auswählen:", fontSize = 13.sp)
+        for (src in Skills.sources) {
+            OutlinedButton(onClick = { vm.loadSource(src) }, modifier = Modifier.fillMaxWidth()) { Text(src) }
+        }
+        Field("Eigene Quelle (owner/repo auf GitHub)", srcField, { srcField = it })
+        OutlinedButton(onClick = { vm.loadSource(srcField) }, modifier = Modifier.fillMaxWidth()) { Text("Quelle durchsuchen") }
+        if (vm.sourceHits.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { vm.closeSource() },
+                title = { Text(vm.sourceName) },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        items(vm.sourceHits) { p ->
+                            TextButton(onClick = { vm.addSkill(p) }) { Text("+ " + p.removeSuffix("/SKILL.md")) }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { vm.closeSource() }) { Text("Fertig") } }
+            )
+        }
 
         Text("Hintergrund", style = MaterialTheme.typography.titleMedium)
         val ctx = LocalContext.current
@@ -695,6 +752,25 @@ fun ProgressExtras() {
         Text("Offene Punkte (${Progress.openItems.size})", style = MaterialTheme.typography.titleSmall)
         for (o in Progress.openItems) {
             Text("• $o", fontSize = 12.sp)
+        }
+    }
+}
+
+
+@Composable
+fun TechChoice(choice: String, onChange: (String) -> Unit) {
+    val options = listOf(
+        "web" to "Web (mit Vorschau)",
+        "native" to "Natives Android (die KI wählt Kotlin oder Java)",
+        "hybrid" to "Hybrid: TV nativ, Handy und Tablet als Web"
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for ((k, label) in options) {
+            if (choice == k) {
+                Button(onClick = {}, modifier = Modifier.fillMaxWidth()) { Text(label) }
+            } else {
+                OutlinedButton(onClick = { onChange(k) }, modifier = Modifier.fillMaxWidth()) { Text(label) }
+            }
         }
     }
 }

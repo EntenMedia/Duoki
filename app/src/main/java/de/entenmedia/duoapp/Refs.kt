@@ -83,9 +83,11 @@ object Refs {
 
         // Android: Klassen im Manifest
         if (manifest != null) {
-            val srcDir = files.firstOrNull {
+            val srcFile = files.firstOrNull {
                 (it.path.endsWith(".kt") || it.path.endsWith(".java")) && it.path.contains("/java/")
-            }?.path?.substringBeforeLast('/')
+            }
+            val srcDir = srcFile?.path?.substringBeforeLast('/')
+            val srcExt = if (srcFile?.path?.endsWith(".java") == true) "java" else "kt"
             for (m in manifestClass.findAll(manifest.content)) {
                 val name = m.groupValues[1]
                 if (name.startsWith("android.") || name.startsWith("androidx.") || name.startsWith("com.google.")) continue
@@ -93,7 +95,7 @@ object Refs {
                 val decl = Regex("""\b(class|object)\s+$simple\b""")
                 val found = files.any { (it.path.endsWith(".kt") || it.path.endsWith(".java")) && decl.containsMatchIn(it.content) }
                 if (!found && srcDir != null) {
-                    add("$srcDir/$simple.kt", "Die Klasse $simple steht im Manifest, ist aber nirgends definiert", "Die Klasse $simple vollständig schreiben")
+                    add("$srcDir/$simple.$srcExt", "Die Klasse $simple steht im Manifest, ist aber nirgends definiert", "Die Klasse $simple vollständig schreiben")
                 }
             }
         }

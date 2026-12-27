@@ -30,6 +30,22 @@ class Prefs(ctx: Context) {
     var nvAllowOthers: Boolean
         get() = p.getBoolean("nvAllowOthers", false)
         set(v) = p.edit().putBoolean("nvAllowOthers", v).apply()
+    /** off = nie denken, fix = nur bei Planung und Korrektur, always = immer */
+    var thinkMode: String
+        get() = get("thinkMode", "fix")
+        set(v) = put("thinkMode", v)
+    var c7Key: String
+        get() = get("c7Key")
+        set(v) = put("c7Key", v)
+    var skillsJson: String
+        get() = p.getString("skillsJson", "[]") ?: "[]"
+        set(v) = p.edit().putString("skillsJson", v).apply()
+    var skillsInit: Boolean
+        get() = p.getBoolean("skillsInit", false)
+        set(v) = p.edit().putBoolean("skillsInit", v).apply()
+    var ownSkillOn: Boolean
+        get() = p.getBoolean("ownSkillOn", true)
+        set(v) = p.edit().putBoolean("ownSkillOn", v).apply()
     var nvParallel: Int
         get() = p.getInt("nvParallel", 2).coerceIn(1, 4)
         set(v) = p.edit().putInt("nvParallel", v.coerceIn(1, 4)).apply()

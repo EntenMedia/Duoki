@@ -22,9 +22,9 @@ class GitHub(private val s: Prefs) {
     private fun raw(method: String, path: String, body: JSONObject? = null): Pair<Int, String> {
         val b = Request.Builder()
             .url("https://api.github.com$path")
-            .header("Authorization", "Bearer ${s.ghToken}")
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
+        if (s.ghToken.isNotBlank()) b.header("Authorization", "Bearer ${s.ghToken}")
         val rb = (body?.toString() ?: "{}").toRequestBody(Http.JSON)
         when (method) {
             "GET" -> b.get()
@@ -141,6 +141,35 @@ class GitHub(private val s: Prefs) {
         api("PATCH", "/repos/$full/git/refs/heads/$branch", JSONObject().put("sha", sha))
         log("GitHub: 1 Commit mit ${entries.length()} Datei-Änderungen hochgeladen.")
         PushResult(sha, newPushed)
+    }
+
+    // ---------- Skills ----------
+
+    /** Pfade aller SKILL.md-Dateien eines öffentlichen Repositories (owner/repo). */
+    suspend fun findSkills(ownerRepo: String): List<String> = io {
+        val branch = api("GET", "/repos/$ownerRepo").getString("default_branch")
+        val tree = api("GET", "/repos/$ownerRepo/git/trees/$branch?recursive=1").getJSONArray("tree")
+        val out = mutableListOf<String>()
+        for (i in 0 until tree.length()) {
+            val p = tree.getJSONObject(i).optString("path")
+            if (p.endsWith("SKILL.md", ignoreCase = true)) out.add(p)
+        }
+        out
+    }
+
+    suspend fun fetchText(ownerRepo: String, path: String): String = io {
+        val b = Request.Builder().url("https://api.github.com/repos/$ownerRepo/contents/$path")
+            .header("Accept", "application/vnd.github.raw+json")
+        if (s.ghToken.isNotBlank()) b.header("Authorization", "Bearer ${s.ghToken}")
+        val (code, text) = Http.call(b.get().build())
+        if (code !in 200..299) throw IOException("GitHub $code: ${text.take(200)}")
+        text
+    }
+
+    suspend fun repoLicense(ownerRepo: String): String = io {
+        val j = api("GET", "/repos/$ownerRepo")
+        val lic = j.optJSONObject("license")
+        lic?.optString("spdx_id")?.takeIf { it.isNotBlank() && it != "NOASSERTION" } ?: "keine Lizenz angegeben"
     }
 
     // ---------- Bestehende Projekte ----------

@@ -64,8 +64,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var tech by mutableStateOf("")
         private set
+    var skills by mutableStateOf<List<Skill>>(emptyList())
+        private set
+    var ownSkillOn by mutableStateOf(settings.ownSkillOn)
+        private set
+    var sourceName by mutableStateOf("")
+        private set
+    var sourceHits by mutableStateOf<List<String>>(emptyList())
+        private set
     var repos by mutableStateOf<List<String>>(emptyList())
         private set
+
+    init {
+        skills = Skills.load(settings)
+        if (!settings.skillsInit) installDefaultSkills(silent = true)
+    }
 
     init {
         // Verfügbarkeit von Gemini und NVIDIA regelmäßig prüfen (nur wenn gerade nichts gebaut wird)
@@ -76,6 +89,108 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     try { pingNvidia(settings) } catch (e: Exception) { Health.nvidia = Status(3, "offline") }
                 }
                 delay(45_000)
+            }
+        }
+    }
+
+    // ---------- Skills ----------
+
+    private fun saveSkills(list: List<Skill>) {
+        Skills.save(settings, list)
+        skills = list
+    }
+
+    fun setOwnSkill(on: Boolean) {
+        settings.ownSkillOn = on
+        ownSkillOn = on
+    }
+
+    fun toggleSkill(id: String, on: Boolean) {
+        val list = Skills.load(settings)
+        list.find { it.id == id }?.enabled = on
+        saveSkills(list)
+    }
+
+    fun removeSkill(id: String) {
+        val list = Skills.load(settings)
+        list.removeAll { it.id == id }
+        saveSkills(list)
+    }
+
+    private suspend fun addSkillFrom(gh: GitHub, repo: String, path: String, enabled: Boolean) {
+        val raw = gh.fetchText(repo, path)
+        val lic = gh.repoLicense(repo)
+        val folder = path.substringBeforeLast('/', "").substringAfterLast('/')
+        val name = folder.ifBlank { repo.substringAfter('/') }
+        val list = Skills.load(settings)
+        val id = "$repo:$path"
+        list.removeAll { it.id == id }
+        list.add(Skill(id, name, repo, path, enabled, Skills.phaseFor(name), lic, Skills.clean(raw)))
+        saveSkills(list)
+    }
+
+    /** Lädt die fünf Standard-Skills (Fehlersuche, Prüfung, Schreiben, Design) von GitHub. */
+    fun installDefaultSkills(silent: Boolean = false) {
+        viewModelScope.launch {
+            val gh = GitHub(settings)
+            var okCount = 0
+            val byRepo = Skills.defaults.groupBy({ it.first }, { it.second })
+            for ((repo, names) in byRepo) {
+                try {
+                    val paths = gh.findSkills(repo)
+                    for (n in names) {
+                        val path = paths.firstOrNull { it.substringBeforeLast('/', "").substringAfterLast('/') == n }
+                            ?: if (n == "karpathy-guidelines") paths.firstOrNull() else null
+                        if (path == null) {
+                            if (!silent) addLog("Skill „$n“ nicht in $repo gefunden.")
+                            continue
+                        }
+                        addSkillFrom(gh, repo, path, true)
+                        okCount++
+                    }
+                } catch (e: Exception) {
+                    if (!silent) addLog("Skills aus $repo nicht ladbar: ${e.message?.take(120)}")
+                }
+            }
+            if (okCount > 0) settings.skillsInit = true
+            if (!silent) addLog("$okCount Standard-Skill(s) geladen.")
+        }
+    }
+
+    /** Sucht alle SKILL.md eines Repositories, damit du die nützlichen auswählen kannst. */
+    fun loadSource(ownerRepo: String) {
+        val repo = ownerRepo.trim().removePrefix("https://github.com/").trim('/')
+        if (repo.isBlank()) return
+        viewModelScope.launch {
+            try {
+                val paths = GitHub(settings).findSkills(repo)
+                if (paths.isEmpty()) {
+                    addLog("In $repo wurde keine SKILL.md gefunden.")
+                    return@launch
+                }
+                val favs = listOf("compose", "tv", "leanback", "edge", "performance", "kotlin", "coroutine")
+                sourceHits = paths.sortedBy { p -> if (favs.any { p.lowercase().contains(it) }) 0 else 1 }
+                sourceName = repo
+            } catch (e: Exception) {
+                addLog("$repo nicht gefunden oder nicht ladbar: ${e.message?.take(120)}")
+            }
+        }
+    }
+
+    fun closeSource() {
+        sourceHits = emptyList()
+        sourceName = ""
+    }
+
+    fun addSkill(path: String) {
+        val repo = sourceName
+        if (repo.isBlank()) return
+        viewModelScope.launch {
+            try {
+                addSkillFrom(GitHub(settings), repo, path, true)
+                addLog("Skill hinzugefügt: ${path.substringBeforeLast('/', "").substringAfterLast('/')} ($repo)")
+            } catch (e: Exception) {
+                addLog("Skill nicht ladbar: ${e.message?.take(120)}")
             }
         }
     }
@@ -219,7 +334,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         store.create(name, text.trim())
         val m0 = store.meta(name)
-        m0.put("tech", if (techChoice == "kotlin") "kotlin" else "web")
+        m0.put("tech", if (techChoice == "native" || techChoice == "hybrid") techChoice else "web")
         store.saveMeta(name, m0)
         projects = store.list()
         open(name)
@@ -409,7 +524,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun previewHint(): String = when {
-        tech == "kotlin" -> "Kotlin-Projekt, keine Vorschau möglich"
+        tech == "native" || tech == "kotlin" -> "Natives Projekt, keine Vorschau möglich"
+        tech == "hybrid" && files.isEmpty() -> "noch keine Dateien – erst „Mit KI bauen“"
+        tech == "hybrid" -> "Hybrid: Vorschau nur für den Web-Teil, sobald er fertig ist"
         files.isEmpty() -> "noch keine Dateien – erst „Mit KI bauen“"
         else -> "noch keine index.html vorhanden"
     }

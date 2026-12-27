@@ -18,6 +18,8 @@ object Catalog {
     @Volatile var nvIds: List<String> = emptyList()
     @Volatile var sticky: String? = null
     @Volatile var stickyAt: Long = 0L
+    /** true, wenn der NVIDIA-Zugang Zusatzparameter (Denkphase) ablehnt */
+    @Volatile var noExtras: Boolean = false
 
     fun resolve(p: Preset): String? {
         val ids = nvIds
