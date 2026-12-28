@@ -30,7 +30,7 @@ object Refs {
         return parts.joinToString("/")
     }
 
-    fun check(files: List<PFile>): JSONArray {
+    fun check(files: List<PFile>, pkg: String = ""): JSONArray {
         val out = JSONArray()
         val seen = HashSet<String>()
         val byPath = HashMap<String, PFile>()
@@ -147,6 +147,73 @@ object Refs {
             val web = try { JSONObject(cap.content).optString("webDir", "www") } catch (e: Exception) { "www" }
             if (!ok("$web/index.html")) add("$web/index.html", "Die Startseite der App fehlt oder ist leer", "Die index.html vollständig schreiben")
             if (!ok("package.json")) add("package.json", "package.json fehlt für Capacitor", "package.json mit @capacitor/core, @capacitor/android und @capacitor/cli (^6.2.0) schreiben")
+        }
+
+        // Eigene Importe (Kotlin/Java): jede importierte eigene Klasse oder Funktion muss irgendwo definiert sein
+        if (pkg.isNotEmpty()) {
+            val importRx = Regex("^import\\s+" + Regex.escape(pkg) + "\\.([A-Za-z0-9_.]+)", RegexOption.MULTILINE)
+            for (f in files) {
+                if (!(f.path.endsWith(".kt") || f.path.endsWith(".java"))) continue
+                for (m in importRx.findAll(f.content)) {
+                    val full = m.groupValues[1]
+                    val name = full.substringAfterLast('.')
+                    if (name.isEmpty() || !name[0].isUpperCase()) continue
+                    val decl = Regex("\\b(?:class|object|interface|typealias|fun)\\s+" + Regex.escape(name) + "\\b")
+                    val found = files.any { (it.path.endsWith(".kt") || it.path.endsWith(".java")) && decl.containsMatchIn(it.content) }
+                    if (!found) {
+                        val sub = full.substringBeforeLast('.', "").replace('.', '/')
+                        val dir = pkg.replace('.', '/') + (if (sub.isNotEmpty()) "/$sub" else "")
+                        val ext = if (f.path.endsWith(".java")) "java" else "kt"
+                        add("app/src/main/java/$dir/$name.$ext", "$name wird in ${f.path} importiert, ist aber nirgends definiert", "$name vollständig schreiben")
+                    }
+                }
+            }
+        }
+
+        // Web: getElementById und onclick müssen zu vorhandenen Elementen und Funktionen passen
+        val htmlFiles = files.filter { val e = it.path.substringAfterLast('.', "").lowercase(); e == "html" || e == "htm" }
+        val jsFiles = files.filter { it.path.substringAfterLast('.', "").lowercase() in setOf("js", "mjs", "jsx") }
+        if (htmlFiles.isNotEmpty() && jsFiles.isNotEmpty()) {
+            val ids = HashSet<String>()
+            val idRx = Regex("""\bid\s*=\s*["'`]([^"'`\s{]+)""")
+            for (f in htmlFiles + jsFiles) {
+                for (m in idRx.findAll(f.content)) ids.add(m.groupValues[1])
+            }
+            val getRx = Regex("""getElementById\(\s*["'`]([^"'`]+)["'`]\s*\)""")
+            val missingIds = LinkedHashSet<String>()
+            for (f in jsFiles) {
+                for (m in getRx.findAll(f.content)) {
+                    if (m.groupValues[1] !in ids) missingIds.add(m.groupValues[1])
+                }
+            }
+            val htmlTarget = htmlFiles.minByOrNull { it.path.length }
+            if (missingIds.isNotEmpty() && htmlTarget != null) {
+                add(
+                    htmlTarget.path,
+                    "Das Skript benutzt Elemente mit diesen IDs, die im HTML nicht vorkommen: ${missingIds.take(10).joinToString()}",
+                    "Die fehlenden Elemente mit genau diesen IDs in die Seite aufnehmen und die ganze Datei ausgeben"
+                )
+            }
+            val clickRx = Regex("""\bon(?:click|change|input|submit|keydown|keyup)\s*=\s*["']\s*([A-Za-z_]\w*)\s*\(""")
+            val jsText = jsFiles.joinToString("\n") { it.content }
+            val skipFn = setOf("if", "return", "alert", "confirm", "event", "this", "window", "document")
+            val missingFn = LinkedHashSet<String>()
+            for (f in htmlFiles) {
+                for (m in clickRx.findAll(f.content)) {
+                    val fn = m.groupValues[1]
+                    if (fn in skipFn) continue
+                    val defRx = Regex("""(?:function\s+""" + fn + """\b|\b""" + fn + """\s*=|window\.""" + fn + """\b|\b""" + fn + """\s*:\s*(?:async\s*)?function)""")
+                    if (!defRx.containsMatchIn(jsText) && !f.content.contains("function $fn")) missingFn.add(fn)
+                }
+            }
+            val jsTarget = jsFiles.minByOrNull { it.path.length }
+            if (missingFn.isNotEmpty() && jsTarget != null) {
+                add(
+                    jsTarget.path,
+                    "Das HTML ruft diese Funktionen auf, die nirgends definiert sind: ${missingFn.take(10).joinToString()}",
+                    "Die Funktionen ergänzen und als globale Funktionen bereitstellen; die ganze Datei ausgeben"
+                )
+            }
         }
         return out
     }

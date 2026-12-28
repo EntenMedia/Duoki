@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -94,11 +95,79 @@ private fun stripThink(t: String) = t.replace(Regex("(?s)<think>.*?</think>"), "
 
 class ChatResult(val text: String, val truncated: Boolean)
 
+private class Raw(val code: Int, val text: String, val truncated: Boolean)
+
 class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
-    private val client = Http.client.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
+    /** Streaming: es zählt nur Stille zwischen den Stücken (90 s), nicht die Gesamtdauer einer langen Antwort. */
+    private val client = Http.client.newBuilder()
+        .readTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.MINUTES)
+        .build()
 
     suspend fun chat(system: String, user: String, maxTokens: Int = 16000, think: Boolean? = null): String =
         chatFull(system, user, maxTokens, think).text
+
+    private suspend fun streamCall(req: Request): Raw = suspendCancellableCoroutine { cont ->
+        val call = client.newCall(req)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use { r ->
+                        if (!r.isSuccessful) {
+                            val err = r.body?.string() ?: ""
+                            if (cont.isActive) cont.resume(Raw(r.code, err, false))
+                        } else {
+                            val sb = StringBuilder()
+                            val rawBuf = StringBuilder()
+                            var cut = false
+                            val src = r.body!!.source()
+                            while (!src.exhausted()) {
+                                val line = src.readUtf8Line() ?: break
+                                if (!line.startsWith("data:")) {
+                                    if (rawBuf.length < 400_000) rawBuf.append(line)
+                                    continue
+                                }
+                                val data = line.removePrefix("data:").trim()
+                                if (data == "[DONE]") break
+                                if (data.isEmpty()) continue
+                                try {
+                                    val j = JSONObject(data)
+                                    val ch = j.optJSONArray("choices")
+                                    if (ch != null && ch.length() > 0) {
+                                        val c0 = ch.getJSONObject(0)
+                                        val d = c0.optJSONObject("delta")
+                                        if (d != null && !d.isNull("content")) sb.append(d.optString("content"))
+                                        if (c0.optString("finish_reason") == "length") cut = true
+                                    }
+                                } catch (e: JSONException) {
+                                    // unvollständige Zeile ignorieren
+                                }
+                            }
+                            if (sb.isEmpty() && rawBuf.isNotEmpty()) {
+                                // Der Zugang hat nicht gestreamt, sondern die ganze Antwort auf einmal geschickt
+                                try {
+                                    val c0 = JSONObject(rawBuf.toString()).getJSONArray("choices").getJSONObject(0)
+                                    val msg = c0.getJSONObject("message")
+                                    if (!msg.isNull("content")) sb.append(msg.getString("content"))
+                                    if (c0.optString("finish_reason") == "length") cut = true
+                                } catch (e: JSONException) {
+                                    // keine auswertbare Antwort
+                                }
+                            }
+                            if (cont.isActive) cont.resume(Raw(200, sb.toString(), cut))
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+            }
+        })
+    }
 
     /**
      * think: true = Denkphase an, false = aus, null = Standard des Modells. Die empfohlenen Werte von NVIDIA
@@ -121,6 +190,7 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                     .put("temperature", 1.0)
                     .put("top_p", 0.95)
                     .put("max_tokens", mt)
+                    .put("stream", true)
                     .put(
                         "messages", JSONArray()
                             .put(JSONObject().put("role", "system").put("content", system))
@@ -132,30 +202,39 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                 val req = Request.Builder()
                     .url("https://integrate.api.nvidia.com/v1/chat/completions")
                     .header("Authorization", "Bearer ${s.nvidiaKey}")
+                    .header("Accept", "text/event-stream")
                     .post(body.toString().toRequestBody(Http.JSON))
                     .build()
+                val t0 = System.currentTimeMillis()
                 val result = try {
-                    client.newCall(req).awaitResult()
+                    streamCall(req)
                 } catch (e: IOException) {
                     lastErr = e.message ?: "Netzwerkfehler"
                     Health.nvidia = Status(3, "Netzwerk/Zeitüberschreitung – wiederholt")
-                    if (e is java.net.SocketTimeoutException && thinkNow == true) {
-                        thinkNow = false
-                        Catalog.thinkOffUntil = System.currentTimeMillis() + 20 * 60_000L
-                        note("NVIDIA antwortet nicht – die Denkphase bleibt 20 Minuten aus.")
+                    if (e is java.net.SocketTimeoutException) {
+                        Stats.nvTimeouts++
+                        if (thinkNow == true) {
+                            thinkNow = false
+                            Catalog.thinkOffUntil = System.currentTimeMillis() + 20 * 60_000L
+                            note("NVIDIA antwortet nicht – die Denkphase bleibt 20 Minuten aus.")
+                        }
+                    } else {
+                        Stats.nvErrors++
                     }
                     delay(minOf(60_000L, 4_000L shl attempt))
                     null
                 }
                 if (result == null) continue
-                val (code, text) = result
+                val code = result.code
+                val text = result.text
                 if (code == 200) {
                     Health.nvidia = Status(1, "online")
-                    val choice = JSONObject(text).getJSONArray("choices").getJSONObject(0)
-                    val msg = choice.getJSONObject("message")
-                    val cut = choice.optString("finish_reason") == "length"
-                    return@withContext ChatResult(stripThink(if (msg.isNull("content")) "" else msg.getString("content")), cut)
+                    Stats.nvCalls++
+                    Stats.nvMs += System.currentTimeMillis() - t0
+                    if (result.truncated) Stats.nvCut++
+                    return@withContext ChatResult(stripThink(text), result.truncated)
                 }
+                Stats.nvErrors++
                 lastErr = "HTTP $code ($model): ${text.take(300)}"
                 Health.nvidia = statusForCode(code)
                 if (code == 400 && thinkNow != null && !Catalog.noExtras &&
@@ -230,6 +309,7 @@ class Gemini(private val s: Prefs) {
                     .header("x-goog-api-key", key)
                     .post(body.toString().toRequestBody(Http.JSON))
                     .build()
+                val t0 = System.currentTimeMillis()
                 val result = try {
                     client.newCall(req).awaitResult()
                 } catch (e: IOException) {
@@ -245,6 +325,8 @@ class Gemini(private val s: Prefs) {
                     if (cands == null || cands.length() == 0) throw IOException("Gemini: leere Antwort (${resp.take(200)})")
                     val parts = cands.getJSONObject(0).getJSONObject("content").getJSONArray("parts")
                     idx = (idx + attempt + 1) % keys.size
+                    Stats.gmCalls++
+                    Stats.gmMs += System.currentTimeMillis() - t0
                     Health.gemini = Status(1, "online")
                     return@withContext buildString { for (i in 0 until parts.length()) append(parts.getJSONObject(i).optString("text")) }
                 }

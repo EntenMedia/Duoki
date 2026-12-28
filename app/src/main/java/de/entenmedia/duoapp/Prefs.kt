@@ -3,7 +3,7 @@ package de.entenmedia.duoapp
 import android.content.Context
 
 /** Einstellungen, privat im App-Speicher abgelegt. */
-private const val NV_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+private const val NV_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("duo", Context.MODE_PRIVATE)
@@ -57,6 +57,10 @@ class Prefs(ctx: Context) {
             if (thinkMode == "fix") thinkMode = "off"
             if (p.getInt("nvParallel", 1) == 2) nvParallel = 1
             p.edit().putBoolean("mig3", true).apply()
+        }
+        if (!p.getBoolean("mig4", false)) {
+            if (nvidiaModel == "nvidia/nemotron-3-ultra-550b-a55b") nvidiaModel = NV_MODEL
+            p.edit().putBoolean("mig4", true).apply()
         }
     }
 

@@ -755,6 +755,13 @@ fun ProgressExtras() {
             Text(e, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
         }
     }
+    val stat = Stats.lines()
+    if (stat.isNotEmpty()) {
+        Text("Messwerte", style = MaterialTheme.typography.titleSmall)
+        for (l in stat) {
+            Text(l, fontSize = 12.sp)
+        }
+    }
     if (Progress.openItems.isNotEmpty()) {
         Text("Offene Punkte (${Progress.openItems.size})", style = MaterialTheme.typography.titleSmall)
         for (o in Progress.openItems) {

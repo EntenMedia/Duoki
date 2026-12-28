@@ -1,5 +1,7 @@
 package de.entenmedia.duoapp
 
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -42,6 +44,9 @@ class AgentHooks(
     /** Lädt die gespeicherte Web-App unsichtbar und liefert die Konsolenfehler. */
     val selfTest: suspend () -> List<String> = { emptyList() }
 )
+
+/** Ein Modul, dessen Prüfung im Hintergrund läuft, während das nächste Modul geschrieben wird. */
+private class Pend(val m: JSONObject, val mine: List<PFile>, val probs: Deferred<JSONArray>)
 
 /** Ein offener Punkt der Mängelliste. */
 class Mangel(val path: String, val problem: String, val art: String)
@@ -214,32 +219,45 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             files.addAll(scaffold)
             log("Der Projektrahmen (Build-Dateien, Manifest, Workflow) wurde aus der geprüften Vorlage angelegt.")
             save(scaffold, plan)
+            makeFilePlan(plan, scaffold)
+            save(emptyList(), plan)
         }
         Progress.reqTotal = plan.optJSONArray("anforderungen")?.length() ?: 0
         val done = plan.optJSONArray("fertig") ?: JSONArray().also { plan.put("fertig", it) }
         val modules = plan.getJSONArray("module")
         Progress.startRun(modules.length(), done.length())
-        for (i in 0 until modules.length()) {
-            val m = modules.getJSONObject(i)
-            val name = m.optString("name")
-            if (contains(done, name)) {
-                log("Modul ${i + 1}/${modules.length()} „$name“ ist schon fertig.")
-                continue
+        coroutineScope {
+            var pend: Pend? = null
+            for (i in 0 until modules.length()) {
+                val m = modules.getJSONObject(i)
+                val name = m.optString("name")
+                if (contains(done, name)) {
+                    log("Modul ${i + 1}/${modules.length()} „$name“ ist schon fertig.")
+                    continue
+                }
+                log("Modul ${i + 1}/${modules.length()}: $name")
+                Progress.phase = "Modul ${i + 1} von ${modules.length()}: $name"
+                Progress.detail = "Dateiliste wird geplant"
+                val mine = buildModule(prompt, plan, m, files, i == 0)
+                for (f in mine) {
+                    files.removeAll { it.path == f.path }
+                    files.add(f)
+                }
+                done.put(name)
+                plan.remove("aktuell")
+                Progress.modulesDone = done.length()
+                Progress.filesTotal = 0
+                Progress.filesDone = 0
+                save(mine, plan)
+                // Die Prüfung des vorigen Moduls abschließen; die des aktuellen läuft im Hintergrund weiter,
+                // während das nächste Modul geschrieben wird.
+                val prev = pend
+                if (prev != null) applyReview(plan, prev, files)
+                val snapshot = files.toList()
+                pend = Pend(m, mine, async { safeReview(plan, m, mine, snapshot) })
             }
-            log("Modul ${i + 1}/${modules.length()}: $name")
-            Progress.phase = "Modul ${i + 1} von ${modules.length()}: $name"
-            Progress.detail = "Dateiliste wird geplant"
-            val mine = buildModule(prompt, plan, m, files, i == 0)
-            for (f in mine) {
-                files.removeAll { it.path == f.path }
-                files.add(f)
-            }
-            done.put(name)
-            plan.remove("aktuell")
-            Progress.modulesDone = done.length()
-            Progress.filesTotal = 0
-            Progress.filesDone = 0
-            save(mine, plan)
+            val last = pend
+            if (last != null) applyReview(plan, last, files)
         }
 
         Progress.phase = "Verweisprüfung"
@@ -601,26 +619,120 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             }
         }
         mine.addAll(list.mapNotNull { resultMap[it.path] })
-        var toCheck: List<PFile> = mine
-        for (round in 1..2) {
-            log("Der Chef prüft Modul „$name“ (Runde $round) …")
-            Progress.detail = "Der Chef prüft das Modul (Runde $round)"
-            val probs = review(plan, m, toCheck, all + mine)
-            if (probs.length() == 0) {
-                log("Chef: keine Probleme.")
-                break
-            }
-            log("Der Chef fand ${probs.length()} Problem(e) – Nemotron korrigiert.")
-            val work = (all + mine).toMutableList()
-            val changed = applyProblems(work, probs, plan)
-            for (p in changed) {
-                val f = work.first { it.path == p }
-                if (mine.none { it.path == p }) mine.add(f)
-            }
-            toCheck = mine.filter { it.path in changed }
-        }
         return mine
     }
+
+    private suspend fun safeReview(plan: JSONObject, m: JSONObject, mine: List<PFile>, snapshot: List<PFile>): JSONArray {
+        val name = m.optString("name")
+        return try {
+            log("Der Chef prüft Modul „$name“ …")
+            review(plan, m, mine, snapshot)
+        } catch (e: JSONException) {
+            log("Die Prüfung von „$name“ lieferte kein gültiges Ergebnis.")
+            JSONArray()
+        } catch (e: IOException) {
+            log("Die Prüfung von „$name“ war nicht möglich: ${e.message?.take(100)}")
+            JSONArray()
+        }
+    }
+
+    /** Wendet die Prüfergebnisse an und prüft die geänderten Dateien noch einmal (höchstens 2 Runden). */
+    private suspend fun applyReview(plan: JSONObject, p: Pend, files: MutableList<PFile>) {
+        val name = p.m.optString("name")
+        var probs = p.probs.await()
+        for (round in 1..2) {
+            if (probs.length() == 0) {
+                if (round == 1) log("Chef: keine Probleme in „$name“.")
+                break
+            }
+            log("Der Chef fand ${probs.length()} Problem(e) in „$name“ – Nemotron korrigiert.")
+            val changed = applyProblems(files, probs, plan)
+            save(files.filter { it.path in changed }, plan)
+            if (round == 2) break
+            probs = safeReview(plan, p.m, files.filter { it.path in changed }, files.toList())
+        }
+    }
+
+    private fun reqTextOf(plan: JSONObject): String {
+        val reqs = plan.optJSONArray("anforderungen") ?: return ""
+        return (0 until reqs.length()).joinToString("\n") {
+            "${reqs.getJSONObject(it).optString("id")}: ${reqs.getJSONObject(it).optString("text")}"
+        }
+    }
+
+    /** Dateiplan für das GANZE Projekt mit den öffentlichen Namen jeder Datei, damit alle Module dieselben Namen kennen. */
+    private suspend fun makeFilePlan(plan: JSONObject, scaffold: List<PFile>) {
+        Progress.phase = "Planung"
+        Progress.detail = "Der Chef plant alle Dateien des Projekts mit ihren Schnittstellen"
+        val modules = plan.getJSONArray("module")
+        val modText = (0 until modules.length()).joinToString("\n") {
+            val o = modules.getJSONObject(it)
+            "- ${o.optString("name")}: ${o.optString("ziel")} [Anforderungen: ${o.optJSONArray("anforderungen")}]"
+        }
+        val q = "Projektrahmen:\n${plan.optString("rahmen")}\n\nSchnittstellen-Vertrag:\n${plan.optString("vertrag").take(6000)}\n\n" +
+            "Anforderungen (Wortlaut):\n${reqTextOf(plan).take(40_000)}\n\nModule:\n$modText\n\n" +
+            "Bereits vorhanden (nicht planen):\n${scaffold.joinToString("\n") { "- ${it.path}" }}\n\n" +
+            "Plane JETZT alle Dateien des GANZEN Projekts, modulweise. Pro Datei: modul (Name wie oben), pfad, zweck, " +
+            "zeilen (geschätzt, höchstens etwa 200) und schnittstelle: die öffentlichen Namen mit Signaturen, die andere " +
+            "Dateien verwenden dürfen (zum Beispiel \"class Movie(id: String, title: String); fun loadMovies(): List<Movie>\" " +
+            "oder \"function renderList(items); Element #list\"). Höchstens 5 Dateien pro Modul, keine Binärdateien, keine " +
+            "Build-Dateien, kein Manifest, keine Workflow-Datei. Alle Dateien müssen zusammenpassen: Wer etwas verwendet, " +
+            "nutzt genau die hier genannten Namen. " +
+            "JSON: {\"dateien\":[{\"modul\":\"...\",\"pfad\":\"...\",\"zweck\":\"...\",\"zeilen\":120,\"schnittstelle\":\"...\"}]}"
+        val arr = try {
+            chefJson(q).optJSONArray("dateien")
+        } catch (e: JSONException) {
+            null
+        } catch (e: IOException) {
+            null
+        }
+        if (arr == null || arr.length() == 0) {
+            log("Der Chef lieferte keinen Dateiplan für das ganze Projekt – die Dateien werden je Modul geplant.")
+            return
+        }
+        val valid = JSONArray()
+        val taken = HashSet<String>()
+        for (f in scaffold) taken.add(f.path)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val p = cleanPath(o.optString("pfad")) ?: continue
+            if (!taken.add(p)) continue
+            valid.put(
+                JSONObject().put("modul", o.optString("modul")).put("pfad", p).put("zweck", o.optString("zweck"))
+                    .put("zeilen", o.optInt("zeilen", 120)).put("schnittstelle", o.optString("schnittstelle").take(400))
+            )
+        }
+        plan.put("dateiplan", valid)
+        log("Dateiplan: ${valid.length()} Dateien für das ganze Projekt.")
+    }
+
+    private fun filePlanFor(plan: JSONObject, module: String, all: List<PFile>): List<Item> {
+        val arr = plan.optJSONArray("dateiplan") ?: return emptyList()
+        val out = mutableListOf<Item>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (!o.optString("modul").trim().equals(module.trim(), ignoreCase = true)) continue
+            val p = o.optString("pfad")
+            if (all.none { it.path == p }) out.add(Item(p, o.optString("zweck"), o.optInt("zeilen", 120)))
+        }
+        return out
+    }
+
+    /** Alle geplanten Dateien aller Module mit ihren öffentlichen Namen (für Schreiber und Prüfer). */
+    private fun planOverview(plan: JSONObject, limit: Int): String {
+        val arr = plan.optJSONArray("dateiplan") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            sb.append("- ${o.optString("pfad")} (${o.optString("modul")}): ${o.optString("zweck")}")
+            val sch = o.optString("schnittstelle")
+            if (sch.isNotBlank()) sb.append(" | Namen: ").append(sch)
+            sb.append('\n')
+            if (sb.length > limit) break
+        }
+        return sb.toString().take(limit)
+    }
+
 
     /** Dateiliste des Moduls: beim Fortsetzen die gesicherte, sonst neu von Nemotron geplant und sofort gesichert. */
     private suspend fun stepList(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Item> {
@@ -638,7 +750,8 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 return out
             }
         }
-        val list = listFiles(prompt, plan, m, all)
+        val planned = filePlanFor(plan, name, all)
+        val list = if (planned.isNotEmpty()) planned else listFiles(prompt, plan, m, all)
         val arr = JSONArray()
         for (p in list) arr.put(JSONObject().put("pfad", p.path).put("zweck", p.purpose).put("zeilen", p.lines))
         plan.put("aktuell", JSONObject().put("modul", name).put("dateien", arr).put("geschrieben", 0))
@@ -652,7 +765,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "- ${modules.getJSONObject(it).optString("name")}: ${modules.getJSONObject(it).optString("ziel")}"
         }
         val known = all.joinToString("\n") { "- ${it.path}" }
-        val user = "Vollständige Projektbeschreibung:\n${prompt.take(30000)}\n\nProjektrahmen (fest, existiert bereits):\n" +
+        val user = "Vollständige Projektbeschreibung:\n${prompt.take(8000)}\n\nProjektrahmen (fest, existiert bereits):\n" +
             "${plan.optString("rahmen")}\n\nSchnittstellen-Vertrag:\n${plan.optString("vertrag").take(6000)}\n\n" +
             "Module:\n$overview\n\nBereits vorhandene Dateien:\n$known\n\n" +
             "Anforderungen dieses Moduls (Wortlaut des Nutzers):\n${modReq(plan, m)}\n" +
@@ -715,12 +828,13 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         }
         val ui = group.any { isUiFile(it.path) }
         val skillsText = if (ui) Skills.textFor(s, Skills.WRITE, Skills.DESIGN, limit = 6000) else Skills.textFor(s, Skills.WRITE, limit = 6000)
-        val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\n" +
+        val user = "Gesamtbeschreibung der App:\n${prompt.take(8000)}\n\n" +
             "Projektrahmen (fest, nicht ändern):\n${plan.optString("rahmen")}\n\n" +
             "Schnittstellen-Vertrag (verbindlich):\n${plan.optString("vertrag").take(6000)}\n\n" +
             "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
             "Anforderungen dieses Moduls (Wortlaut des Nutzers):\n${modReq(plan, m)}\n" +
             "Alle geplanten Dateien dieses Moduls (verwende exakt diese Namen und Pfade für Verweise):\n$siblings\n\n" +
+            (planOverview(plan, 10_000).let { if (it.isNotBlank()) "Projektweiter Dateiplan mit den öffentlichen Namen aller Module (nutze genau diese Namen):\n$it\n" else "" }) +
             "Vorhandene Namen im Projekt (Symbolindex):\n${Symbols.build(done, 6000)}\n\n" +
             (if (moduleDocs.isNotBlank()) "Aktuelle Dokumentation (Context7):\n$moduleDocs\n\n" else "") +
             skillsText +
@@ -775,6 +889,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 pending = emptyList()
                 break
             }
+            Stats.rewrites += bad.size
             log("Qualitätskontrolle: ${bad.size} von ${pending.size} Datei(en) werden neu geschrieben (${reasons.joinToString("; ").take(300)}).")
             pending = bad
             hint = "ACHTUNG: Folgende Dateien fehlten oder waren fehlerhaft: ${reasons.joinToString("; ")}. Schreibe NUR diese " +
@@ -806,13 +921,14 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             }
         }
         val skillsText = if (isUiFile(path)) Skills.textFor(s, Skills.WRITE, Skills.DESIGN, limit = 6000) else Skills.textFor(s, Skills.WRITE, limit = 6000)
-        val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\n" +
+        val user = "Gesamtbeschreibung der App:\n${prompt.take(8000)}\n\n" +
             "Projektrahmen (fest, nicht ändern):\n${plan.optString("rahmen")}\n\n" +
             "Schnittstellen-Vertrag (verbindlich):\n${plan.optString("vertrag").take(6000)}\n\n" +
             "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
             "Anforderungen dieses Moduls (Wortlaut des Nutzers):\n${modReq(plan, m)}\n" +
             "Alle geplanten Dateien dieses Moduls (einige werden gleichzeitig geschrieben; verwende exakt diese Namen " +
             "und Pfade für Verweise):\n$siblings\n\n" +
+            (planOverview(plan, 10_000).let { if (it.isNotBlank()) "Projektweiter Dateiplan mit den öffentlichen Namen aller Module (nutze genau diese Namen):\n$it\n" else "" }) +
             "Vorhandene Namen im Projekt (Symbolindex):\n${Symbols.build(done, 8000)}\n\n" +
             (if (moduleDocs.isNotBlank()) "Aktuelle Dokumentation (Context7):\n$moduleDocs\n\n" else "") +
             skillsText +
@@ -836,6 +952,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             last = r.first
             val problem = Validator.check(path, last, r.second) ?: return last
             lastProblem = problem
+            Stats.rewrites++
             log("Qualitätskontrolle: $path – $problem (Versuch ${attempt + 1} von 3)")
             hint = "ACHTUNG: Deine letzte Fassung war fehlerhaft: $problem. Schreibe die Datei jetzt NEU, vollständig und " +
                 "bis zum Ende. Halte sie unter etwa 200 Zeilen und schreibe nur das Nötige."
@@ -888,6 +1005,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             (modReq(plan, m).let { if (it.isNotBlank()) "Anforderungen dieses Moduls:\n$it" else "" }) +
             (plan.optString("vertrag").let { if (it.isNotBlank()) "Schnittstellen-Vertrag:\n${it.take(3000)}\n" else "" }) +
             "Alle Dateien im Projekt:\n${all.joinToString("\n") { "- ${it.path}" }.take(8000)}\n\n" +
+            (planOverview(plan, 8_000).let { if (it.isNotBlank()) "Projektweiter Dateiplan mit den öffentlichen Namen aller Module:\n$it\n" else "" }) +
             "Namen im Projekt (Symbolindex; Querverweise müssen dazu passen):\n${Symbols.build(all, 10_000)}\n\n" + reqLine
         val out = JSONArray()
         val parts = chunks(check, 50_000)
@@ -965,7 +1083,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     private suspend fun refCheck(plan: JSONObject, files: MutableList<PFile>): List<PFile> {
         val changedAll = mutableSetOf<String>()
         for (round in 1..2) {
-            val arr = Refs.check(files)
+            val arr = Refs.check(files, plan.optString("paket"))
             if (arr.length() == 0) break
             log("Verweisprüfung: ${arr.length()} fehlende oder leere Datei(en) werden nachgeschrieben.")
             for (k in 0 until minOf(arr.length(), 15)) {
@@ -1020,7 +1138,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             for (m in offen.filter { it.art == "validator" }) {
                 probs.put(JSONObject().put("pfad", m.path).put("problem", m.problem).put("loesung", "Datei vollständig und korrekt schreiben."))
             }
-            val refs = Refs.check(files)
+            val refs = Refs.check(files, plan.optString("paket"))
             for (i in 0 until refs.length()) probs.put(refs.getJSONObject(i))
             if (probs.length() == 0) break
             Progress.phase = "Nachbesserung"
@@ -1030,7 +1148,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             syncOpen()
             changedAll.addAll(applyProblems(files, probs, plan))
         }
-        val left = Refs.check(files)
+        val left = Refs.check(files, plan.optString("paket"))
         for (i in 0 until left.length()) {
             val o = left.getJSONObject(i)
             addOpen(o.optString("pfad"), o.optString("problem"), "ref")
@@ -1069,52 +1187,64 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             byPath.getOrPut(p) { mutableListOf() }.add("- ${o.optString("problem")} → ${o.optString("loesung")}")
         }
         val changed = mutableSetOf<String>()
-        for ((p, issues) in byPath) {
-            log("Nemotron korrigiert $p")
-            val existing = files.find { it.path == p }
-            val user = "Stack: ${plan.optString("stack")}\nKurzfassung: ${plan.optString("kurzfassung").take(1500)}\n" +
-                "Projektrahmen:\n${plan.optString("rahmen")}\n" +
-                "Schnittstellen-Vertrag:\n${plan.optString("vertrag").take(4000)}\n" +
-                "Namen im Projekt:\n${Symbols.build(files, 6000)}\n" +
-                "Alle Dateien: ${files.joinToString { it.path }.take(6000)}\n\n" +
-                Skills.textFor(s, Skills.FIX, Skills.WRITE) +
-                "Aktuelle Datei $p:\n${existing?.content ?: "(Datei existiert noch nicht)"}\n\n" +
-                "Behebe diese Probleme und gib die komplette korrigierte Datei aus:\n${issues.joinToString("\n")}"
-            val thinkFix = s.thinkMode != "off"
-            if (s.patchMode && existing != null && existing.content.lines().size > 60) {
-                val patchUser = user + "\n\nWICHTIG: Abweichend davon gibst du diesmal NICHT die ganze Datei aus, sondern nur die " +
-                    "nötigen Änderungen als Blöcke in genau diesem Format (mehrere Blöcke sind erlaubt):\n" +
-                    "<<<<<<< SEARCH\n(ein Stück der alten Datei, wörtlich und genau einmal vorhanden)\n=======\n" +
-                    "(der neue Text)\n>>>>>>> REPLACE"
-                val pr = nvChatFull(coder, patchUser, thinkFix)
-                val np = Patch.apply(existing.content, pr.text)
-                if (np != null && Validator.check(p, np, false) == null) {
-                    existing.content = np
-                    changed.add(p)
-                    log("$p wurde gezielt geändert (nur die betroffenen Stellen).")
-                    continue
+        val sem = Semaphore(maxOf(2, minOf(3, s.nvParallel)))
+        coroutineScope {
+            for ((p, issues) in byPath) {
+                launch {
+                    sem.withPermit {
+                        fixOne(files, p, issues, plan)
+                        changed.add(p)
+                    }
                 }
-                log("Eine gezielte Änderung ist bei $p nicht möglich – die Datei wird neu geschrieben.")
             }
-            var fixed = ""
-            var hint = ""
-            var lastProb = ""
-            for (attempt in 0..2) {
-                val r = nvChatFull(coder, user + hint, thinkFix)
-                fixed = stripFence(r.text)
-                val prob = Validator.check(p, fixed, r.truncated)
-                if (prob == null) {
-                    lastProb = ""
-                    break
-                }
-                lastProb = prob
-                log("Qualitätskontrolle: $p – $prob (Versuch ${attempt + 1} von 3)")
-                hint = "\n\nACHTUNG: Deine letzte Fassung war fehlerhaft: $prob. Schreibe die Datei NEU, vollständig und bis zum Ende, unter etwa 200 Zeilen."
-            }
-            if (lastProb.isNotEmpty()) addOpen(p, lastProb, "validator")
-            if (existing != null) existing.content = fixed else files.add(PFile(p, fixed))
-            changed.add(p)
         }
         return changed
+    }
+
+    private suspend fun fixOne(files: MutableList<PFile>, p: String, issues: List<String>, plan: JSONObject) {
+        log("Nemotron korrigiert $p")
+        val existing = files.find { it.path == p }
+        val user = "Stack: ${plan.optString("stack")}\nKurzfassung: ${plan.optString("kurzfassung").take(1500)}\n" +
+            "Projektrahmen:\n${plan.optString("rahmen")}\n" +
+            "Schnittstellen-Vertrag:\n${plan.optString("vertrag").take(4000)}\n" +
+            (planOverview(plan, 6_000).let { if (it.isNotBlank()) "Projektweiter Dateiplan mit den öffentlichen Namen:\n$it\n" else "" }) +
+            "Namen im Projekt:\n${Symbols.build(files, 6000)}\n" +
+            "Alle Dateien: ${files.joinToString { it.path }.take(6000)}\n\n" +
+            Skills.textFor(s, Skills.FIX, Skills.WRITE, limit = 8000) +
+            "Aktuelle Datei $p:\n${existing?.content ?: "(Datei existiert noch nicht)"}\n\n" +
+            "Behebe diese Probleme und gib die komplette korrigierte Datei aus:\n${issues.joinToString("\n")}"
+        val thinkFix = s.thinkMode != "off"
+        if (s.patchMode && existing != null && existing.content.lines().size > 60) {
+            val patchUser = user + "\n\nWICHTIG: Abweichend davon gibst du diesmal NICHT die ganze Datei aus, sondern nur die " +
+                "nötigen Änderungen als Blöcke in genau diesem Format (mehrere Blöcke sind erlaubt):\n" +
+                "<<<<<<< SEARCH\n(ein Stück der alten Datei, wörtlich und genau einmal vorhanden)\n=======\n" +
+                "(der neue Text)\n>>>>>>> REPLACE"
+            val pr = nvChatFull(coder, patchUser, thinkFix)
+            val np = Patch.apply(existing.content, pr.text)
+            if (np != null && Validator.check(p, np, false) == null) {
+                existing.content = np
+                log("$p wurde gezielt geändert (nur die betroffenen Stellen).")
+                return
+            }
+            log("Eine gezielte Änderung ist bei $p nicht möglich – die Datei wird neu geschrieben.")
+        }
+        var fixed = ""
+        var hint = ""
+        var lastProb = ""
+        for (attempt in 0..2) {
+            val r = nvChatFull(coder, user + hint, thinkFix)
+            fixed = stripFence(r.text)
+            val prob = Validator.check(p, fixed, r.truncated)
+            if (prob == null) {
+                lastProb = ""
+                break
+            }
+            lastProb = prob
+            Stats.rewrites++
+            log("Qualitätskontrolle: $p – $prob (Versuch ${attempt + 1} von 3)")
+            hint = "\n\nACHTUNG: Deine letzte Fassung war fehlerhaft: $prob. Schreibe die Datei NEU, vollständig und bis zum Ende, unter etwa 200 Zeilen."
+        }
+        if (lastProb.isNotEmpty()) addOpen(p, lastProb, "validator")
+        if (existing != null) existing.content = fixed else files.add(PFile(p, fixed))
     }
 }

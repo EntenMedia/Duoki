@@ -567,7 +567,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             web.loadUrl("https://appassets.androidplatform.net/${target.second}")
-            delay(6000)
+            delay(4000)
+            // Klick-Test: einmal alle Schaltflächen anklicken und die Konsolenfehler sammeln
+            web.evaluateJavascript(
+                "(function(){var els=document.querySelectorAll('button,[role=button],a[href^=\"#\"],input[type=button],input[type=submit]');" +
+                    "var n=0;els.forEach(function(e){if(n++>40)return;try{e.click();}catch(x){console.error('Klick-Fehler: '+x.message);}});})();",
+                null
+            )
+            delay(3000)
         } finally {
             web.destroy()
         }

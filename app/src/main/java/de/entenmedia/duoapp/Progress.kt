@@ -37,6 +37,7 @@ object Progress {
         startFraction = 0f
         reqTotal = 0
         reqDone = 0
+        Stats.reset()
         openItems.clear()
         buildErrors.clear()
     }
