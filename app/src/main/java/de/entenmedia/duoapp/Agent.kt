@@ -30,6 +30,9 @@ fun stripFence(t0: String): String {
 
 data class GenResult(val files: List<PFile>, val plan: JSONObject)
 
+/** Eine geplante Datei eines Moduls mit geschätzter Zeilenzahl. */
+class Item(val path: String, val purpose: String, val lines: Int)
+
 class AgentHooks(
     val log: (String) -> Unit,
     /** Wartet, solange pausiert ist. */
@@ -116,7 +119,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             val d = Docs.fetch(s, lib, m.optString("ziel")) { t -> log(t) }
             if (d.isNotBlank()) sb.append("### ").append(lib).append("\n").append(d).append("\n\n")
         }
-        return sb.toString().take(12_000)
+        return sb.toString().take(5000)
     }
 
     /** Nemotron beantwortet eine Gemini-Aufgabe, mit einer Wiederholung bei ungültigem JSON. */
@@ -426,10 +429,10 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             basis + "Anforderungen (nummeriert, im Wortlaut des Nutzers):\n$reqText\n\n" +
                 "Die Technik ist festgelegt: ${Scaffold.stackName(tech, variant)}. " +
                 "Der Projektrahmen existiert bereits und wird nicht geplant:\n$rahmen\n\n" +
-                "Teile die App in 4 bis 12 Module (Arbeitspakete) und ordne JEDE Anforderung mindestens einem Modul zu " +
+                "Teile die App in 4 bis 20 Module (Arbeitspakete) und ordne JEDE Anforderung mindestens einem Modul zu " +
                 "(über die IDs). Das erste Modul enthält die Startseite bzw. MainActivity und die Grundstruktur der " +
                 "Oberfläche. Pro Modul nur Name, ein Satz Ziel und die Anforderungs-IDs; keine Dateien aufzählen. Halte " +
-                "die Module klein, damit später jede Datei unter etwa 200 Zeilen bleibt. Nenne pro Modul bis zu drei " +
+                "die Module klein: höchstens 4 bis 5 Dateien pro Modul, jede Datei unter etwa 200 Zeilen. Nenne pro Modul bis zu drei " +
                 "Bibliotheken oder Frameworks, deren aktuelle Dokumentation dafür hilfreich ist (zum Beispiel " +
                 "\"Jetpack Compose\", \"Media3\", \"hls.js\"). Bei Hybrid: ein Modul für die TV-Oberfläche (TvApp) und ein " +
                 "Modul für die Web-Oberfläche (index.html).\n" +
@@ -525,59 +528,81 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         return false
     }
 
+    /** Größe einer Schreib-Gruppe in Zeilen; wird kleiner, wenn Antworten abgeschnitten werden. */
+    private var groupLines = 500
+
+    private fun groupItems(items: List<Item>, maxLines: Int): List<List<Item>> {
+        val out = mutableListOf<List<Item>>()
+        var cur = mutableListOf<Item>()
+        var sum = 0
+        for (it in items) {
+            val n = it.lines.coerceIn(10, 1000)
+            if (cur.isNotEmpty() && sum + n > maxLines) {
+                out.add(cur)
+                cur = mutableListOf()
+                sum = 0
+            }
+            cur.add(it)
+            sum += n
+        }
+        if (cur.isNotEmpty()) out.add(cur)
+        return out
+    }
+
     private suspend fun buildModule(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>, first: Boolean): List<PFile> {
         val name = m.optString("name")
         val list = stepList(prompt, plan, m, all)
         moduleDocs = docsFor(m)
         val mine = mutableListOf<PFile>()
         Progress.filesTotal = list.size
-        Progress.filesDone = 0
         val parallel = if (first) 1 else s.nvParallel.coerceIn(1, 4)
-        if (first) log("Das erste Modul wird Datei für Datei nacheinander geschrieben.")
-        else if (parallel > 1) log("Nemotron schreibt bis zu $parallel Dateien gleichzeitig.")
-        val siblings = list.joinToString("\n") { "- ${it.first}: ${it.second}" }
-        val results = arrayOfNulls<PFile>(list.size)
+        val siblings = list.joinToString("\n") { "- ${it.path}: ${it.purpose}" }
+        val resultMap = LinkedHashMap<String, PFile>()
+        for (item in list) {
+            val have = all.firstOrNull { it.path == item.path }
+            if (have != null) resultMap[item.path] = have // beim Fortsetzen: schon gesichert
+        }
+        var doneCount = resultMap.size
+        Progress.filesDone = doneCount
+        val todo = list.filter { it.path !in resultMap }
+        val groups = groupItems(todo, groupLines)
+        if (groups.isNotEmpty()) {
+            log("Nemotron schreibt ${todo.size} Datei(en) in ${groups.size} Auftrag/Aufträgen (je etwa $groupLines Zeilen).")
+            if (parallel > 1) log("Bis zu $parallel Aufträge laufen gleichzeitig.")
+        }
         val sem = Semaphore(parallel)
         val lock = Mutex()
-        var doneCount = 0
         var started = 0
         coroutineScope {
-            for ((i, pz) in list.withIndex()) {
-                val path = pz.first
-                val have = all.firstOrNull { it.path == path }
-                if (have != null) {
-                    // beim Fortsetzen: Datei ist schon gesichert
-                    lock.withLock {
-                        results[i] = have
-                        doneCount++
-                        started++
-                        Progress.filesDone = doneCount
-                    }
-                    continue
-                }
+            for (g in groups) {
                 launch {
                     sem.withPermit {
+                        val names = g.joinToString { it.path.substringAfterLast('/') }
                         val ctxFiles = lock.withLock {
-                            started++
-                            log("Nemotron schreibt ${started}/${list.size}: $path")
-                            Progress.detail = "Datei $started von ${list.size}: $path"
-                            all + results.filterNotNull()
+                            started += g.size
+                            log("Nemotron schreibt: $names ($started von ${todo.size})")
+                            Progress.detail = "Dateien $started von ${todo.size}: $names"
+                            all + resultMap.values
                         }
-                        val f = PFile(path, writeValidated(prompt, plan, m, ctxFiles, path, pz.second, siblings))
-                        lock.withLock {
-                            results[i] = f
-                            doneCount++
-                            plan.optJSONObject("aktuell")?.put("geschrieben", doneCount)
-                            Progress.filesDone = doneCount
+                        val written = writeGroupValidated(prompt, plan, m, ctxFiles, g, siblings)
+                        for (item in g) {
+                            val content = written[item.path] ?: continue
+                            val f = PFile(item.path, content)
+                            lock.withLock {
+                                resultMap[item.path] = f
+                                doneCount++
+                                plan.optJSONObject("aktuell")?.put("geschrieben", doneCount)
+                                Progress.filesDone = doneCount
+                            }
+                            save(listOf(f), plan)
                         }
-                        save(listOf(f), plan)
                     }
                 }
             }
         }
-        mine.addAll(results.filterNotNull())
+        mine.addAll(list.mapNotNull { resultMap[it.path] })
         var toCheck: List<PFile> = mine
-        for (round in 1..3) {
+        for (round in 1..2) {
             log("Der Chef prüft Modul „$name“ (Runde $round) …")
             Progress.detail = "Der Chef prüft das Modul (Runde $round)"
             val probs = review(plan, m, toCheck, all + mine)
@@ -598,16 +623,16 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
     }
 
     /** Dateiliste des Moduls: beim Fortsetzen die gesicherte, sonst neu von Nemotron geplant und sofort gesichert. */
-    private suspend fun stepList(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Pair<String, String>> {
+    private suspend fun stepList(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Item> {
         val name = m.optString("name")
         val cur = plan.optJSONObject("aktuell")
         if (cur != null && cur.optString("modul") == name) {
             val arr = cur.optJSONArray("dateien")
             if (arr != null && arr.length() > 0) {
-                val out = mutableListOf<Pair<String, String>>()
+                val out = mutableListOf<Item>()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    out.add(Pair(o.optString("pfad"), o.optString("zweck")))
+                    out.add(Item(o.optString("pfad"), o.optString("zweck"), o.optInt("zeilen", 120)))
                 }
                 log("Die gesicherte Dateiliste des Moduls wird fortgesetzt.")
                 return out
@@ -615,13 +640,13 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
         }
         val list = listFiles(prompt, plan, m, all)
         val arr = JSONArray()
-        for (p in list) arr.put(JSONObject().put("pfad", p.first).put("zweck", p.second))
+        for (p in list) arr.put(JSONObject().put("pfad", p.path).put("zweck", p.purpose).put("zeilen", p.lines))
         plan.put("aktuell", JSONObject().put("modul", name).put("dateien", arr).put("geschrieben", 0))
         save(emptyList(), plan)
         return list
     }
 
-    private suspend fun listFiles(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Pair<String, String>> {
+    private suspend fun listFiles(prompt: String, plan: JSONObject, m: JSONObject, all: List<PFile>): List<Item> {
         val modules = plan.getJSONArray("module")
         val overview = (0 until modules.length()).joinToString("\n") {
             "- ${modules.getJSONObject(it).optString("name")}: ${modules.getJSONObject(it).optString("ziel")}"
@@ -634,19 +659,20 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             "Liste ALLE Dateien auf, die für das Modul „${m.optString("name")}“ (${m.optString("ziel")}) neu erstellt " +
             "werden müssen, damit jede dieser Anforderungen vollständig funktioniert und mit den anderen Modulen " +
             "zusammenpasst. Keine Binärdateien, keine bereits vorhandenen Dateien, keine Build-Dateien, kein Manifest " +
-            "und keine Workflow-Datei (der Projektrahmen existiert bereits). Plane die Dateien so, dass jede höchstens " +
-            "etwa 200 Zeilen lang wird; teile größere Bereiche in mehrere Dateien. " +
-            "Nur JSON: {\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\"}]}"
+            "und keine Workflow-Datei (der Projektrahmen existiert bereits). Plane höchstens 5 Dateien pro Modul und " +
+            "jede Datei so, dass sie höchstens etwa 200 Zeilen lang wird; teile größere Bereiche in mehrere Dateien. " +
+            "Schätze für jede Datei die Zeilenzahl („zeilen“). " +
+            "Nur JSON: {\"dateien\":[{\"pfad\":\"...\",\"zweck\":\"...\",\"zeilen\":120}]}"
         var lastErr = ""
         for (attempt in 1..2) {
             try {
                 val arr = extractJson(nvChat("Du planst Projektdateien. Antworte ausschließlich mit gültigem JSON.", user))
                     .optJSONArray("dateien") ?: JSONArray()
-                val out = mutableListOf<Pair<String, String>>()
+                val out = mutableListOf<Item>()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val p = cleanPath(o.optString("pfad")) ?: continue
-                    if (all.none { it.path == p }) out.add(Pair(p, o.optString("zweck")))
+                    if (all.none { it.path == p }) out.add(Item(p, o.optString("zweck"), o.optInt("zeilen", 120)))
                 }
                 if (out.isNotEmpty()) return out
                 lastErr = "leere Dateiliste"
@@ -655,6 +681,113 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             }
         }
         throw IOException("Nemotron lieferte keine brauchbare Dateiliste für „${m.optString("name")}“: $lastErr")
+    }
+
+    // ---------- Gruppen schreiben ----------
+
+    private val fileRx = Regex("""####\s*FILE:\s*(.+?)\s*\n(.*?)\n####\s*END FILE""", RegexOption.DOT_MATCHES_ALL)
+
+    /** Liest die vollständigen Dateien aus einer Gruppen-Antwort; eine abgeschnittene letzte Datei fällt weg. */
+    private fun parseFiles(text: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for (mt in fileRx.findAll(text)) {
+            val path = cleanPath(mt.groupValues[1].trim().trim('`', '*')) ?: continue
+            val body = stripFence(mt.groupValues[2])
+            if (body.isNotBlank()) out[path] = body
+        }
+        return out
+    }
+
+    private suspend fun writeGroup(
+        prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, group: List<Item>,
+        siblings: String, hint: String
+    ): ChatResult {
+        val ctx = buildString {
+            var total = 0
+            for (f in done) {
+                if (total + f.content.length > 25_000) {
+                    append("(weitere Datei: ${f.path})\n")
+                    continue
+                }
+                append("=== ${f.path} ===\n${f.content}\n")
+                total += f.content.length
+            }
+        }
+        val ui = group.any { isUiFile(it.path) }
+        val skillsText = if (ui) Skills.textFor(s, Skills.WRITE, Skills.DESIGN, limit = 6000) else Skills.textFor(s, Skills.WRITE, limit = 6000)
+        val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\n" +
+            "Projektrahmen (fest, nicht ändern):\n${plan.optString("rahmen")}\n\n" +
+            "Schnittstellen-Vertrag (verbindlich):\n${plan.optString("vertrag").take(6000)}\n\n" +
+            "Aktuelles Modul: ${m.optString("name")} – ${m.optString("ziel")}\n" +
+            "Anforderungen dieses Moduls (Wortlaut des Nutzers):\n${modReq(plan, m)}\n" +
+            "Alle geplanten Dateien dieses Moduls (verwende exakt diese Namen und Pfade für Verweise):\n$siblings\n\n" +
+            "Vorhandene Namen im Projekt (Symbolindex):\n${Symbols.build(done, 6000)}\n\n" +
+            (if (moduleDocs.isNotBlank()) "Aktuelle Dokumentation (Context7):\n$moduleDocs\n\n" else "") +
+            skillsText +
+            "Bereits geschriebene Dateien:\n$ctx\n" +
+            "Schreibe jetzt vollständig diese Dateien, eine nach der anderen:\n" +
+            group.joinToString("\n") { "- ${it.path}: ${it.purpose}" } +
+            "\n\nFormat der Antwort (genau so, ohne Erklärungen und ohne Markdown-Zäune):\n" +
+            "#### FILE: <pfad>\n<kompletter Dateiinhalt>\n#### END FILE\n" +
+            (if (hint.isNotBlank()) "\n$hint" else "")
+        return nvChatFull(coder, user, s.thinkMode == "always")
+    }
+
+    /**
+     * Schreibt eine Gruppe von Dateien in einem Auftrag, prüft jede Datei sofort und wiederholt nur die fehlenden
+     * oder fehlerhaften. Bleibt etwas übrig, wird es einzeln geschrieben.
+     */
+    private suspend fun writeGroupValidated(
+        prompt: String, plan: JSONObject, m: JSONObject, done: List<PFile>, group: List<Item>, siblings: String
+    ): Map<String, String> {
+        val accepted = LinkedHashMap<String, String>()
+        var pending: List<Item> = group
+        var hint = ""
+        var truncatedOnce = false
+        var attemptsUsed = 0
+        for (attempt in 0..1) {
+            attemptsUsed++
+            val r = writeGroup(prompt, plan, m, done, pending, siblings, hint)
+            if (r.truncated) {
+                truncatedOnce = true
+                groupLines = maxOf(150, groupLines * 6 / 10)
+                log("Die Antwort war zu lang und wurde abgeschnitten – die Gruppen werden kleiner (jetzt etwa $groupLines Zeilen).")
+            }
+            val parsed = parseFiles(r.text)
+            val bad = mutableListOf<Item>()
+            val reasons = mutableListOf<String>()
+            for (item in pending) {
+                val c = parsed[item.path]
+                if (c == null) {
+                    bad.add(item)
+                    reasons.add("${item.path}: fehlt oder wurde abgeschnitten")
+                    continue
+                }
+                val prob = Validator.check(item.path, c, false)
+                if (prob == null) {
+                    accepted[item.path] = c
+                } else {
+                    bad.add(item)
+                    reasons.add("${item.path}: $prob")
+                }
+            }
+            if (bad.isEmpty()) {
+                pending = emptyList()
+                break
+            }
+            log("Qualitätskontrolle: ${bad.size} von ${pending.size} Datei(en) werden neu geschrieben (${reasons.joinToString("; ").take(300)}).")
+            pending = bad
+            hint = "ACHTUNG: Folgende Dateien fehlten oder waren fehlerhaft: ${reasons.joinToString("; ")}. Schreibe NUR diese " +
+                "Dateien jetzt neu, vollständig und bis zum Ende; halte jede unter etwa 200 Zeilen."
+        }
+        if (!truncatedOnce && pending.isEmpty() && attemptsUsed == 1 && groupLines < 700) {
+            groupLines = minOf(700, groupLines * 115 / 100)
+        }
+        for (item in pending) {
+            val ctx = done + accepted.map { PFile(it.key, it.value) }
+            accepted[item.path] = writeValidated(prompt, plan, m, ctx, item.path, item.purpose, siblings)
+        }
+        return accepted
     }
 
     private suspend fun writeFile(
@@ -672,7 +805,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 total += f.content.length
             }
         }
-        val skillsText = if (isUiFile(path)) Skills.textFor(s, Skills.WRITE, Skills.DESIGN) else Skills.textFor(s, Skills.WRITE)
+        val skillsText = if (isUiFile(path)) Skills.textFor(s, Skills.WRITE, Skills.DESIGN, limit = 6000) else Skills.textFor(s, Skills.WRITE, limit = 6000)
         val user = "Gesamtbeschreibung der App:\n${prompt.take(30000)}\n\n" +
             "Projektrahmen (fest, nicht ändern):\n${plan.optString("rahmen")}\n\n" +
             "Schnittstellen-Vertrag (verbindlich):\n${plan.optString("vertrag").take(6000)}\n\n" +
@@ -778,6 +911,10 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 if (u != null) for (k in 0 until u.length()) covered.add(u.optString(k))
             }
         }
+        for (k in 0 until minOf(out.length(), 30)) {
+            val o = out.getJSONObject(k)
+            log("• ${o.optString("pfad")}: ${o.optString("problem").take(170)}")
+        }
         return out
     }
 
@@ -807,7 +944,11 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                     "und beschreibe genau, was zu tun ist. Ist eine Anforderung in Wahrheit schon vollständig umgesetzt, " +
                     "lasse sie weg. JSON: {\"probleme\":[{\"pfad\":\"...\",\"problem\":\"...\",\"loesung\":\"...\"}]}"
                 val extra = geminiJson(q2).optJSONArray("probleme") ?: JSONArray()
-                for (k in 0 until extra.length()) probs.put(extra.getJSONObject(k))
+                for (k in 0 until extra.length()) {
+                    val o = extra.getJSONObject(k)
+                    probs.put(o)
+                    log("• ${o.optString("pfad")}: ${o.optString("problem").take(170)}")
+                }
             }
         }
         if (probs.length() == 0) {
@@ -827,6 +968,10 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
             val arr = Refs.check(files)
             if (arr.length() == 0) break
             log("Verweisprüfung: ${arr.length()} fehlende oder leere Datei(en) werden nachgeschrieben.")
+            for (k in 0 until minOf(arr.length(), 15)) {
+                val o = arr.getJSONObject(k)
+                log("• ${o.optString("pfad")}: ${o.optString("problem").take(170)}")
+            }
             changedAll.addAll(applyProblems(files, arr, plan))
         }
         return files.filter { it.path in changedAll }
@@ -936,7 +1081,7 @@ class Agent(private val s: Prefs, private val h: AgentHooks) {
                 "Aktuelle Datei $p:\n${existing?.content ?: "(Datei existiert noch nicht)"}\n\n" +
                 "Behebe diese Probleme und gib die komplette korrigierte Datei aus:\n${issues.joinToString("\n")}"
             val thinkFix = s.thinkMode != "off"
-            if (existing != null && existing.content.lines().size > 60) {
+            if (s.patchMode && existing != null && existing.content.lines().size > 60) {
                 val patchUser = user + "\n\nWICHTIG: Abweichend davon gibst du diesmal NICHT die ganze Datei aus, sondern nur die " +
                     "nötigen Änderungen als Blöcke in genau diesem Format (mehrere Blöcke sind erlaubt):\n" +
                     "<<<<<<< SEARCH\n(ein Stück der alten Datei, wörtlich und genau einmal vorhanden)\n=======\n" +

@@ -365,6 +365,7 @@ fun SettingsScreen(vm: MainViewModel) {
     var nvModel by remember { mutableStateOf(s.nvidiaModel) }
     var nvAuto by remember { mutableStateOf(s.nvAuto) }
     var nvOthers by remember { mutableStateOf(s.nvAllowOthers) }
+    var patchOn by remember { mutableStateOf(s.patchMode) }
     var modelMenu by remember { mutableStateOf(false) }
     var rpm by remember { mutableStateOf(s.rpm.toString()) }
     var nvPar by remember { mutableStateOf(s.nvParallel.toString()) }
@@ -388,6 +389,7 @@ fun SettingsScreen(vm: MainViewModel) {
         s.rpm = rpm.toIntOrNull() ?: 38
         s.nvAuto = nvAuto
         s.nvAllowOthers = nvOthers
+        s.patchMode = patchOn
         s.nvParallel = nvPar.toIntOrNull() ?: 2
         s.thinkMode = thinkMode
         s.c7Key = c7
@@ -442,6 +444,11 @@ fun SettingsScreen(vm: MainViewModel) {
             Switch(nvOthers, { nvOthers = it })
             Spacer(Modifier.width(8.dp))
             Text("Als Ersatz auch Fremdmodelle erlauben (MiniMax, Kimi, Qwen)")
+        }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Switch(patchOn, { patchOn = it })
+            Spacer(Modifier.width(8.dp))
+            Text("Korrekturen als gezielte Änderungen (statt ganze Datei neu)")
         }
         Field("Anfragen pro Minute (höchstens 38)", rpm, { rpm = it.filter(Char::isDigit) }, number = true)
         Field("Gleichzeitige Nemotron-Aufgaben (1 bis 4, Standard 2)", nvPar, { nvPar = it.filter(Char::isDigit) }, number = true)

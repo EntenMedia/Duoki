@@ -20,6 +20,8 @@ object Catalog {
     @Volatile var stickyAt: Long = 0L
     /** true, wenn der NVIDIA-Zugang Zusatzparameter (Denkphase) ablehnt */
     @Volatile var noExtras: Boolean = false
+    /** Bis zu diesem Zeitpunkt bleibt die Denkphase aus (nach einer Zeitüberschreitung). */
+    @Volatile var thinkOffUntil: Long = 0L
 
     fun resolve(p: Preset): String? {
         val ids = nvIds

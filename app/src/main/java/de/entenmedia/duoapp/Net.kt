@@ -112,7 +112,7 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
             var idx = chain.indexOf(Catalog.active(s)).coerceAtLeast(0)
             var lastErr = "unbekannt"
             var mt = maxTokens
-            var thinkNow = think
+            var thinkNow = if (System.currentTimeMillis() < Catalog.thinkOffUntil) false else think
             for (attempt in 0..11) {
                 Limits.nv.acquire()
                 val model = chain[idx]
@@ -141,7 +141,8 @@ class Nemotron(private val s: Prefs, private val note: (String) -> Unit = {}) {
                     Health.nvidia = Status(3, "Netzwerk/Zeitüberschreitung – wiederholt")
                     if (e is java.net.SocketTimeoutException && thinkNow == true) {
                         thinkNow = false
-                        note("NVIDIA antwortet nicht – wiederhole mit kürzerer Denkphase.")
+                        Catalog.thinkOffUntil = System.currentTimeMillis() + 20 * 60_000L
+                        note("NVIDIA antwortet nicht – die Denkphase bleibt 20 Minuten aus.")
                     }
                     delay(minOf(60_000L, 4_000L shl attempt))
                     null

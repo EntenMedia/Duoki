@@ -32,7 +32,7 @@ class Prefs(ctx: Context) {
         set(v) = p.edit().putBoolean("nvAllowOthers", v).apply()
     /** off = nie denken, fix = nur bei Planung und Korrektur, always = immer */
     var thinkMode: String
-        get() = get("thinkMode", "fix")
+        get() = get("thinkMode", "off")
         set(v) = put("thinkMode", v)
     var c7Key: String
         get() = get("c7Key")
@@ -46,8 +46,22 @@ class Prefs(ctx: Context) {
     var ownSkillOn: Boolean
         get() = p.getBoolean("ownSkillOn", true)
         set(v) = p.edit().putBoolean("ownSkillOn", v).apply()
+    /** Korrekturen als SEARCH/REPLACE-Blöcke statt ganzer Datei (Standard: aus) */
+    var patchMode: Boolean
+        get() = p.getBoolean("patchMode", false)
+        set(v) = p.edit().putBoolean("patchMode", v).apply()
+
+    /** Einmalige Umstellung auf die neuen Standardwerte (Denkphase aus, 1 gleichzeitige Aufgabe). */
+    fun migrate() {
+        if (!p.getBoolean("mig3", false)) {
+            if (thinkMode == "fix") thinkMode = "off"
+            if (p.getInt("nvParallel", 1) == 2) nvParallel = 1
+            p.edit().putBoolean("mig3", true).apply()
+        }
+    }
+
     var nvParallel: Int
-        get() = p.getInt("nvParallel", 2).coerceIn(1, 4)
+        get() = p.getInt("nvParallel", 1).coerceIn(1, 4)
         set(v) = p.edit().putInt("nvParallel", v.coerceIn(1, 4)).apply()
     var nvAuto: Boolean
         get() = p.getBoolean("nvAuto", true)

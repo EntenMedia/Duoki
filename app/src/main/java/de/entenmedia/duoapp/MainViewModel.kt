@@ -76,6 +76,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     init {
+        settings.migrate()
         skills = Skills.load(settings)
         if (!settings.skillsInit) installDefaultSkills(silent = true)
     }
