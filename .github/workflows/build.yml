@@ -6,9 +6,6 @@ on:
     branches: [ main, master ]
     paths-ignore: [ '*.zip' ]
 
-permissions:
-  contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,37 +20,17 @@ jobs:
           git fetch origin "$BRANCH"
           git checkout -B "$BRANCH" FETCH_HEAD
 
-      - name: Namenskonflikt beheben und auf main speichern
-        env:
-          BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          sed -i 's/fun setPrompt(/fun updatePrompt(/' app/src/main/java/de/entenmedia/duoapp/MainViewModel.kt
-          sed -i 's/vm\.setPrompt(/vm.updatePrompt(/' app/src/main/java/de/entenmedia/duoapp/MainActivity.kt
-          if ! git diff --quiet; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add -A
-            git commit -m "Fix: setPrompt in updatePrompt umbenannt"
-            git push origin "HEAD:$BRANCH"
-          fi
-
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: 8.9
 
       - name: Android-Lizenzen akzeptieren
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-
-      - name: Debug-Schluessel wiederverwenden
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: debug-keystore-v1
 
       - name: APK bauen
         shell: bash
@@ -69,7 +46,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: apk
+          name: DuoKI-APK
           path: "**/build/outputs/apk/debug/*.apk"
